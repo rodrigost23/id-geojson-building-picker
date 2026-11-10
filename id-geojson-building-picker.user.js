@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         iD building picker (Rio edificacoes)
 // @namespace    id-geojson-building-picker
-// @version      0.3.0
+// @version      0.3.1
 // @updateURL    https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @downloadURL  https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @description  Alt+click a building in iD to fetch its footprint from the Rio de Janeiro buildings service and create an editable OSM building from it.
@@ -172,9 +172,9 @@
     const open = first[0] === last[0] && first[1] === last[1] ? ring.slice(0, -1) : ring;
     if (open.length < 3) return null;
 
-    const nodes = open.map((loc) => iD.osmNode({ loc }));
+    const nodes = open.map((loc) => new iD.osmNode({ loc }));
     const nodeIds = nodes.map((node) => node.id);
-    const way = iD.osmWay({
+    const way = new iD.osmWay({
       nodes: nodeIds.concat(nodeIds[0]),
       tags: buildTags(feature.properties || {}),
     });
@@ -268,3 +268,4 @@
     }
   }, 500);
 })();
+
