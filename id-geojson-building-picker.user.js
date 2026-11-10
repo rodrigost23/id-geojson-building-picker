@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         iD building picker (Rio edificacoes)
 // @namespace    id-geojson-building-picker
-// @version      0.4.1
+// @version      0.4.2
 // @updateURL    https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @downloadURL  https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @description  Alt+click a building in iD to fetch its footprint from the Rio de Janeiro buildings service. Updates the existing OSM building when there is one, otherwise creates it. Alt+Shift+click adds overlapping parts as building:part. Alt+Ctrl+click always creates a new building.
@@ -34,8 +34,14 @@
       A120: { building: 'roof' },
       A121: { building: 'warehouse' },
       A122: { 'building:part': 'yes' },
+      A104: { 'building:part': 'yes' },
+      A105: { 'building:part': 'yes' },
     },
-    typePriority: ['A101', 'A121', 'A113', 'A119', 'A120', 'A122', 'A103'],
+    typePriority: ['A101', 'A121', 'A113', 'A119', 'A120', 'A122', 'A103', 'A104', 'A105'],
+    // Skip a low, large footprint as main building when it holds at least
+    // minBodies separate footprints that are minGain meters taller and
+    // minAreaRatio times smaller.
+    baseDetection: [10, 2, 2],
     searchRadiusPx: 12,
     maxRadiusMeters: 15,
     reuseNodeMeters: 0.5,
@@ -246,9 +252,57 @@
     return candidates;
   }
 
+  function shareInside(inner, outer) {
+    const open = inner.ring.slice(0, -1);
+    if (!open.length) return 0;
+    const edgeToleranceMeters = 0.3;
+    const inside = open.filter(
+      (p) => ringContains(outer.ring, p) || distanceToRing(outer.ring, p) < edgeToleranceMeters,
+    );
+    return inside.length / open.length;
+  }
+
+  function interiorShare(inner, outer) {
+    const open = inner.ring.slice(0, -1);
+    if (!open.length) return 0;
+    const cx = open.reduce((sum, p) => sum + p[0], 0) / open.length;
+    const cy = open.reduce((sum, p) => sum + p[1], 0) / open.length;
+    const samples = [[cx, cy], ...open.map((p) => [p[0] + (cx - p[0]) * 0.2, p[1] + (cy - p[1]) * 0.2])]
+      .filter((p) => ringContains(inner.ring, p));
+    if (!samples.length) return 0;
+    return samples.filter((p) => ringContains(outer.ring, p)).length / samples.length;
+  }
+
+  function heightOf(candidate) {
+    const raw = Number(candidate.props[CONFIG.heightProperty]);
+    return Number.isFinite(raw) ? raw : 0;
+  }
+
+  function isBase(candidate, candidates) {
+    const [minGain, minAreaRatio, minBodies] = CONFIG.baseDetection;
+    const taller = candidates.filter(
+      (other) =>
+        other.key !== candidate.key &&
+        shareInside(other, candidate) >= 0.8 &&
+        heightOf(other) >= heightOf(candidate) + minGain &&
+        candidate.area >= other.area * minAreaRatio,
+    );
+    const separate = taller.filter(
+      (one) => !taller.some((other) => other !== one && shareInside(one, other) >= 0.8),
+    );
+    return separate.length >= minBodies;
+  }
+
+  function choosePrimary(candidates) {
+    return candidates.find((c) => !isBase(c, candidates)) || candidates[0];
+  }
+
   function overlappingParts(primary, candidates) {
     return candidates.filter(
-      (c) => c.key !== primary.key && boundsOverlap(c.bounds, primary.bounds),
+      (c) =>
+        c.key !== primary.key &&
+        boundsOverlap(c.bounds, primary.bounds) &&
+        (interiorShare(c, primary) >= 0.5 || interiorShare(primary, c) >= 0.5),
     );
   }
 
@@ -509,7 +563,7 @@
         toast('No building footprint near this point.');
         return;
       }
-      const primary = candidates[0];
+      const primary = choosePrimary(candidates);
       if (event[CONFIG.partsKey]) {
         addParts(ctx, primary, candidates);
       } else {
