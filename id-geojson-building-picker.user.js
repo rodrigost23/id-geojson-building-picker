@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         iD building picker (Rio edificacoes)
 // @namespace    id-geojson-building-picker
-// @version      0.6.0
+// @version      0.6.1
 // @updateURL    https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @downloadURL  https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @description  Alt+click a building in iD to fetch its footprint from the Rio de Janeiro buildings service. Updates the existing OSM building when there is one, otherwise creates it. Alt+Shift+click adds overlapping parts as building:part. Alt+Ctrl+click always creates a new building.
@@ -43,6 +43,10 @@
     // minBodies separate footprints that are minGain meters taller and
     // minAreaRatio times smaller.
     baseDetection: [10, 2, 2],
+    // How the building outline height is handled when building parts exist.
+    // leave: the outline gets no height from this script and parts carry the heights.
+    // max: the outline is raised to the tallest part, as the OSM wiki recommends.
+    outlineHeight: 'leave',
     searchRadiusPx: 12,
     maxRadiusMeters: 15,
     reuseNodeMeters: 0.5,
@@ -435,7 +439,7 @@
     };
   }
 
-  function replaceGeometryAction(ctx, existing, candidate) {
+  function replaceGeometryAction(ctx, existing, candidate, skipHeight) {
     const iD = (ctx && ctx.lib) || window.iD;
     const open = openRing(candidate.ring);
     if (open.length < 3) return null;
@@ -473,7 +477,7 @@
       });
       let way = g.entity(existing.id);
       const tags = { ...way.tags };
-      if (height && !tags.height) tags.height = height;
+      if (height && !tags.height && !skipHeight) tags.height = height;
       g = g.replace(way.update({ nodes: nodeIds.concat(nodeIds[0]), tags }));
       oldNodes.forEach((node) => {
         if (reused.has(node.id)) return;
@@ -614,7 +618,9 @@
       return;
     }
     const top = Math.max(...cluster.map(heightOf));
-    if (outline && top > 0) actions.push(raiseOutlineHeight(outline.id, top));
+    if (CONFIG.outlineHeight === 'max' && outline && top > 0) {
+      actions.push(raiseOutlineHeight(outline.id, top));
+    }
     ctx.perform(...actions, 'Add building parts from Rio buildings service');
     ctx.select(wayIds);
     toast(
@@ -629,6 +635,7 @@
       ? null
       : findExistingBuilding(ctx, representativePoints(primary, loc));
     const parts = pendingParts(ctx, primary, candidates);
+    const skipHeight = CONFIG.outlineHeight !== 'max' && parts.length > 0;
     const hint = parts.length
       ? ` ${parts.length} overlapping part(s): Alt+Shift+click to add.`
       : '';
@@ -643,7 +650,7 @@
         );
         return;
       }
-      const action = replaceGeometryAction(ctx, existing.way, primary);
+      const action = replaceGeometryAction(ctx, existing.way, primary, skipHeight);
       if (!action) {
         toast('Footprint has too few points.');
         return;
@@ -654,7 +661,9 @@
       return;
     }
 
-    const built = newBuildingActions(ctx, primary, buildTags(primary.props, false));
+    const outlineTags = buildTags(primary.props, false);
+    if (skipHeight) delete outlineTags.height;
+    const built = newBuildingActions(ctx, primary, outlineTags);
     if (!built) {
       toast('Footprint has too few points.');
       return;
