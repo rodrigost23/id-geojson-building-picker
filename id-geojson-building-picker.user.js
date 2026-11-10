@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         iD building picker (Rio edificacoes)
 // @namespace    id-geojson-building-picker
-// @version      0.4.2
+// @version      0.4.3
 // @updateURL    https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @downloadURL  https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @description  Alt+click a building in iD to fetch its footprint from the Rio de Janeiro buildings service. Updates the existing OSM building when there is one, otherwise creates it. Alt+Shift+click adds overlapping parts as building:part. Alt+Ctrl+click always creates a new building.
@@ -293,8 +293,8 @@
     return separate.length >= minBodies;
   }
 
-  function choosePrimary(candidates) {
-    return candidates.find((c) => !isBase(c, candidates)) || candidates[0];
+  function choosePrimary(pool, all) {
+    return pool.find((c) => !isBase(c, all)) || pool[0];
   }
 
   function overlappingParts(primary, candidates) {
@@ -558,12 +558,13 @@
 
     busy = true;
     try {
-      const candidates = await fetchCandidates(loc, Math.round(radius * 10) / 10);
-      if (!candidates.length) {
+      const candidates = await fetchCandidates(loc, CONFIG.maxRadiusMeters);
+      const nearby = candidates.filter((c) => c.distance <= radius + 0.05);
+      if (!nearby.length) {
         toast('No building footprint near this point.');
         return;
       }
-      const primary = choosePrimary(candidates);
+      const primary = choosePrimary(nearby, candidates);
       if (event[CONFIG.partsKey]) {
         addParts(ctx, primary, candidates);
       } else {
