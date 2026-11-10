@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         iD building picker (Rio edificacoes)
 // @namespace    id-geojson-building-picker
-// @version      0.6.1
+// @version      0.6.2
 // @updateURL    https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @downloadURL  https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @description  Alt+click a building in iD to fetch its footprint from the Rio de Janeiro buildings service. Updates the existing OSM building when there is one, otherwise creates it. Alt+Shift+click adds overlapping parts as building:part. Alt+Ctrl+click always creates a new building.
@@ -46,7 +46,7 @@
     // How the building outline height is handled when building parts exist.
     // leave: the outline gets no height from this script and parts carry the heights.
     // max: the outline is raised to the tallest part, as the OSM wiki recommends.
-    outlineHeight: 'leave',
+    outlineHeight: 'max',
     searchRadiusPx: 12,
     maxRadiusMeters: 15,
     reuseNodeMeters: 0.5,
