@@ -1,13 +1,14 @@
 // ==UserScript==
 // @name         iD building picker (Rio edificacoes)
 // @namespace    id-geojson-building-picker
-// @version      0.2.0
+// @version      0.3.0
+// @updateURL    https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
+// @downloadURL  https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @description  Alt+click a building in iD to fetch its footprint from the Rio de Janeiro buildings service and create an editable OSM building from it.
-// @match        https://www.openstreetmap.org/edit*
-// @match        https://ideditor.com/*
-// @match        https://rapideditor.org/*
-// @match        https://*.ideditor.org/*
-// @run-at       document-idle
+// @match        https://www.openstreetmap.org/id*
+// @match        https://ideditor.netlify.app/*
+// @match        https://ideditor-release.netlify.app/*
+// @run-at       document-start
 // @grant        none
 // ==/UserScript==
 
@@ -34,11 +35,49 @@
     contextTimeoutMs: 30000,
   };
 
+  /**
+   * The openstreetmap.org embed keeps the editor context in a closure, so it is
+   * captured by wrapping the factory function on the global iD namespace.
+   */
+  function installContextHook() {
+    function wrapNamespace(namespace) {
+      if (!namespace || typeof namespace !== 'object') return namespace;
+      return new Proxy(namespace, {
+        get(target, prop) {
+          const value = Reflect.get(target, prop, target);
+          if (prop === 'coreContext' && typeof value === 'function') {
+            return function (...args) {
+              const created = value.apply(this, args);
+              window.__buildingPickerContext = created;
+              return created;
+            };
+          }
+          return value;
+        },
+      });
+    }
+
+    if (Object.getOwnPropertyDescriptor(window, 'iD')) return;
+    let stored;
+    Object.defineProperty(window, 'iD', {
+      configurable: true,
+      enumerable: true,
+      get() {
+        return stored;
+      },
+      set(value) {
+        stored = wrapNamespace(value);
+      },
+    });
+  }
+
+  installContextHook();
+
   const addedKeys = new Set();
   let busy = false;
 
   function getContext() {
-    const candidate = window.context || window.id || null;
+    const candidate = window.__buildingPickerContext || window.context || window.id || null;
     const ready =
       candidate &&
       typeof candidate.perform === 'function' &&
