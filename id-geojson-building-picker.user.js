@@ -1,13 +1,14 @@
 // ==UserScript==
 // @name         iD building picker (Rio edificacoes)
 // @namespace    id-geojson-building-picker
-// @version      0.4.3
+// @version      0.5.0
 // @updateURL    https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @downloadURL  https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @description  Alt+click a building in iD to fetch its footprint from the Rio de Janeiro buildings service. Updates the existing OSM building when there is one, otherwise creates it. Alt+Shift+click adds overlapping parts as building:part. Alt+Ctrl+click always creates a new building.
 // @match        https://www.openstreetmap.org/id*
 // @match        https://ideditor.netlify.app/*
 // @match        https://ideditor-release.netlify.app/*
+// @match        https://rapideditor.org/*
 // @run-at       document-start
 // @grant        none
 // ==/UserScript==
@@ -86,7 +87,56 @@
 
   let busy = false;
 
+  function wrapIdContext(raw) {
+    return {
+      raw,
+      lib: window.iD,
+      graph: () => raw.graph(),
+      history: () => raw.history(),
+      perform: (...args) => raw.perform(...args),
+      select: (ids) => raw.enter(window.iD.modeSelect(raw, ids)),
+      projection: raw.projection,
+      mapNode: () => raw.container().select('.main-map').node(),
+    };
+  }
+
+  function wrapRapidContext(raw, rapid) {
+    const editor = raw.systems.editor;
+    const Extent = raw.viewport.visibleExtent().constructor;
+    return {
+      raw,
+      lib: {
+        osmNode: rapid.osmNode,
+        osmWay: rapid.osmWay,
+        actionAddEntity: rapid.actionAddEntity,
+        geoExtent: Extent,
+      },
+      graph: () => editor.staging.graph,
+      history: () => ({ intersects: (extent) => editor.intersects(extent) }),
+      perform: (...args) => {
+        const last = args[args.length - 1];
+        const annotation = typeof last === 'string' ? args.pop() : '';
+        editor.perform(...args);
+        editor.commit({ annotation, selectedIDs: [] });
+      },
+      select: (ids) => raw.enter('select-osm', { selection: { osm: ids } }),
+      projection: { invert: (point) => raw.viewport.unproject(point) },
+      mapNode: () =>
+        Array.from(document.querySelectorAll('.supersurface canvas')).find(
+          (el) => el.getBoundingClientRect().width > 0,
+        ) || document.querySelector('.main-map'),
+    };
+  }
+
+  let wrapped = null;
+
   function getContext() {
+    const rapidRaw = window.rapidContext;
+    const rapid = window.Rapid;
+    if (rapidRaw && rapid && rapidRaw.systems && rapidRaw.systems.editor && rapidRaw.viewport) {
+      if (!wrapped || wrapped.raw !== rapidRaw) wrapped = wrapRapidContext(rapidRaw, rapid);
+      return wrapped;
+    }
     const candidate = window.__buildingPickerContext || window.context || window.id || null;
     const ready =
       candidate &&
@@ -94,7 +144,9 @@
       typeof candidate.enter === 'function' &&
       candidate.projection &&
       typeof window.iD === 'object';
-    return ready ? candidate : null;
+    if (!ready) return null;
+    if (!wrapped || wrapped.raw !== candidate) wrapped = wrapIdContext(candidate);
+    return wrapped;
   }
 
   function toast(message) {
@@ -328,7 +380,7 @@
   }
 
   function findExistingWay(ctx, target, predicate) {
-    const iD = window.iD;
+    const iD = (ctx && ctx.lib) || window.iD;
     const points = typeof target[0] === 'number' ? [target] : target;
     const graph = ctx.graph();
     const pad = 0.000001;
@@ -371,7 +423,7 @@
   }
 
   function newBuildingActions(ctx, candidate, tags) {
-    const iD = window.iD;
+    const iD = (ctx && ctx.lib) || window.iD;
     const open = openRing(candidate.ring);
     if (open.length < 3) return null;
     const nodes = open.map((loc) => new iD.osmNode({ loc }));
@@ -384,7 +436,7 @@
   }
 
   function replaceGeometryAction(ctx, existing, candidate) {
-    const iD = window.iD;
+    const iD = (ctx && ctx.lib) || window.iD;
     const open = openRing(candidate.ring);
     if (open.length < 3) return null;
 
@@ -446,7 +498,7 @@
   }
 
   function mapNodeOf(ctx) {
-    return ctx.container().select('.main-map').node();
+    return ctx.mapNode();
   }
 
   function shouldHandle(ctx, event) {
@@ -477,7 +529,7 @@
   }
 
   function addParts(ctx, primary, candidates) {
-    const iD = window.iD;
+    const iD = (ctx && ctx.lib) || window.iD;
     const parts = pendingParts(ctx, primary, candidates);
     if (!parts.length) {
       toast('No more overlapping parts here.');
@@ -496,12 +548,12 @@
       return;
     }
     ctx.perform(...actions, 'Add building parts from Rio buildings service');
-    ctx.enter(iD.modeSelect(ctx, wayIds));
+    ctx.select(wayIds);
     toast(`Added ${wayIds.length} part(s): ${parts.map(describe).join('; ')}`);
   }
 
   function updateOrCreate(ctx, loc, primary, candidates, forceNew) {
-    const iD = window.iD;
+    const iD = (ctx && ctx.lib) || window.iD;
     const existing = forceNew
       ? null
       : findExistingBuilding(ctx, representativePoints(primary, loc));
@@ -526,7 +578,7 @@
         return;
       }
       ctx.perform(action, 'Update building outline from Rio buildings service');
-      ctx.enter(iD.modeSelect(ctx, [existing.way.id]));
+      ctx.select([existing.way.id]);
       toast(`Updated the existing building outline.${hint}`);
       return;
     }
@@ -537,7 +589,7 @@
       return;
     }
     ctx.perform(...built.actions, 'Add building from Rio buildings service');
-    ctx.enter(iD.modeSelect(ctx, [built.wayId]));
+    ctx.select([built.wayId]);
     toast(`Building added (${describe(primary)}).${hint}`);
   }
 
