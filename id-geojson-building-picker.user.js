@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         iD building picker (Rio edificacoes)
 // @namespace    id-geojson-building-picker
-// @version      0.5.0
+// @version      0.6.0
 // @updateURL    https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @downloadURL  https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @description  Alt+click a building in iD to fetch its footprint from the Rio de Janeiro buildings service. Updates the existing OSM building when there is one, otherwise creates it. Alt+Shift+click adds overlapping parts as building:part. Alt+Ctrl+click always creates a new building.
@@ -340,7 +340,14 @@
         candidate.area >= other.area * minAreaRatio,
     );
     const separate = taller.filter(
-      (one) => !taller.some((other) => other !== one && shareInside(one, other) >= 0.8),
+      (one) =>
+        !candidates.some(
+          (other) =>
+            other.key !== candidate.key &&
+            other.key !== one.key &&
+            heightOf(other) < heightOf(one) - 0.05 &&
+            shareInside(one, other) >= 0.8,
+        ),
     );
     return separate.length >= minBodies;
   }
@@ -379,7 +386,7 @@
       .slice(0, 12);
   }
 
-  function findExistingWay(ctx, target, predicate) {
+  function findExistingWay(ctx, target, predicate, ringTest) {
     const iD = (ctx && ctx.lib) || window.iD;
     const points = typeof target[0] === 'number' ? [target] : target;
     const graph = ctx.graph();
@@ -396,7 +403,9 @@
       for (const way of ways) {
         try {
           const ring = graph.childNodes(way).map((n) => n.loc);
-          if (ring.length >= 4 && ringContains(ring, point)) return { way, ring };
+          if (ring.length >= 4 && ringContains(ring, point) && (!ringTest || ringTest(ring))) {
+            return { way, ring };
+          }
         } catch (err) {
           console.warn('[building-picker] skipped way with missing nodes', way.id);
         }
@@ -410,16 +419,7 @@
   }
 
   function pendingParts(ctx, primary, candidates) {
-    return overlappingParts(primary, candidates).filter((part) => {
-      const found = findExistingWay(
-        ctx,
-        representativePoints(part, part.ring[0]),
-        (tags) => Boolean(tags['building:part']),
-      );
-      if (!found) return true;
-      const ratio = part.area / ringArea(found.ring);
-      return ratio < 0.5 || ratio > 2;
-    });
+    return overlappingParts(primary, candidates).filter((part) => !isMappedPart(ctx, part));
   }
 
   function newBuildingActions(ctx, candidate, tags) {
@@ -528,17 +528,83 @@
     return height ? `${label}, ${height} m` : label;
   }
 
+  function roundedHeight(candidate) {
+    return Math.round(heightOf(candidate) * 10) / 10;
+  }
+
+  /** The tallest footprint lower than this one that it sits on top of, if any. */
+  function supportOf(candidate, cluster) {
+    let best = null;
+    cluster.forEach((other) => {
+      if (other.key === candidate.key) return;
+      if (heightOf(other) >= heightOf(candidate) - 0.05) return;
+      const below = shareInside(candidate, other) >= 0.8 || interiorShare(candidate, other) >= 0.5;
+      if (below && (!best || heightOf(other) > heightOf(best))) best = other;
+    });
+    return best;
+  }
+
+  function partTags(candidate, cluster) {
+    const tags = buildTags(candidate.props, true);
+    const support = supportOf(candidate, cluster);
+    if (support && heightOf(support) >= 0.5) tags.min_height = String(roundedHeight(support));
+    return tags;
+  }
+
+  function isMappedPart(ctx, candidate) {
+    return Boolean(
+      findExistingWay(
+        ctx,
+        representativePoints(candidate, candidate.ring[0]),
+        (tags) => Boolean(tags['building:part']),
+        (ring) => {
+          const ratio = candidate.area / ringArea(ring);
+          return ratio >= 0.5 && ratio <= 2;
+        },
+      ),
+    );
+  }
+
+  /** The existing building outline that matches the main footprint, if any. */
+  function outlineFor(ctx, primary) {
+    const found = findExistingBuilding(ctx, representativePoints(primary, primary.ring[0]));
+    if (!found) return null;
+    const ratio = primary.area / ringArea(found.ring);
+    return ratio >= 0.8 && ratio <= 1.25 ? found.way : null;
+  }
+
+  function raiseOutlineHeight(wayId, top) {
+    return function (g) {
+      const way = g.hasEntity(wayId);
+      if (!way) return g;
+      const current = Number(way.tags.height);
+      if (Number.isFinite(current) && current >= top) return g;
+      const height = String(Math.round(top * 10) / 10);
+      return g.replace(way.update({ tags: { ...way.tags, height } }));
+    };
+  }
+
   function addParts(ctx, primary, candidates) {
     const iD = (ctx && ctx.lib) || window.iD;
-    const parts = pendingParts(ctx, primary, candidates);
-    if (!parts.length) {
+    const others = overlappingParts(primary, candidates);
+    const cluster = [primary, ...others];
+    const todo = others.length ? cluster.filter((c) => !isMappedPart(ctx, c)) : [];
+    if (!todo.length) {
       toast('No more overlapping parts here.');
       return;
     }
+    const outline = outlineFor(ctx, primary);
     const actions = [];
     const wayIds = [];
-    parts.forEach((part) => {
-      const built = newBuildingActions(ctx, part, buildTags(part.props, true));
+    todo.forEach((part) => {
+      const tags = partTags(part, cluster);
+      if (part.key === primary.key && outline) {
+        const way = new iD.osmWay({ nodes: outline.nodes.slice(), tags });
+        actions.push(iD.actionAddEntity(way));
+        wayIds.push(way.id);
+        return;
+      }
+      const built = newBuildingActions(ctx, part, tags);
       if (!built) return;
       actions.push(...built.actions);
       wayIds.push(built.wayId);
@@ -547,9 +613,14 @@
       toast('Parts have too few points.');
       return;
     }
+    const top = Math.max(...cluster.map(heightOf));
+    if (outline && top > 0) actions.push(raiseOutlineHeight(outline.id, top));
     ctx.perform(...actions, 'Add building parts from Rio buildings service');
     ctx.select(wayIds);
-    toast(`Added ${wayIds.length} part(s): ${parts.map(describe).join('; ')}`);
+    toast(
+      'Added ' + wayIds.length + ' part(s): ' +
+        todo.map((part) => describe(part) + (partTags(part, cluster).min_height ? ' from ' + partTags(part, cluster).min_height + ' m' : '')).join('; '),
+    );
   }
 
   function updateOrCreate(ctx, loc, primary, candidates, forceNew) {
