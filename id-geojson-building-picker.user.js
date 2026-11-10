@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         iD GeoJSON building picker
+// @name         iD building picker (Rio edificacoes)
 // @namespace    id-geojson-building-picker
-// @version      0.1.0
-// @description  Alt+click a polygon from the custom GeoJSON data layer in iD to create an editable OSM building from it, one at a time.
+// @version      0.2.0
+// @description  Alt+click a building in iD to fetch its footprint from the Rio de Janeiro buildings service and create an editable OSM building from it.
 // @match        https://www.openstreetmap.org/edit*
 // @match        https://ideditor.com/*
 // @match        https://rapideditor.org/*
@@ -14,16 +14,13 @@
 (function () {
   'use strict';
 
-  /**
-   * @typedef {[number, number]} Position
-   * @typedef {Position[][]} PolygonRings
-   * @typedef {{ key: string, rings: PolygonRings, props: Record<string, unknown> }} SourcePolygon
-   */
-
   const CONFIG = {
     /** Modifier that must be held while clicking: altKey, ctrlKey, shiftKey or metaKey. */
     modifierKey: 'altKey',
-    /** Property of the GeoJSON features that holds the building height in meters. */
+    /** Feature service layer queried on click. */
+    serviceUrl:
+      'https://services5.arcgis.com/mgrvZxGU0bSJbVld/arcgis/rest/services/Quadras_Lotes_Edificacoes/FeatureServer/0/query',
+    /** Property that holds the building height in meters. */
     heightProperty: 'ALTURA',
     /** Add a height tag when the property holds a usable value. */
     addHeight: true,
@@ -33,104 +30,76 @@
     baseTags: { building: 'yes' },
     /** Coordinate decimals kept for created nodes. */
     precision: 7,
+    /** Milliseconds the context lookup keeps retrying before reporting a problem. */
+    contextTimeoutMs: 30000,
   };
 
   const addedKeys = new Set();
-  let cachedSource = null;
-  let cachedPolygons = [];
+  let busy = false;
 
   function getContext() {
     const candidate = window.context || window.id || null;
     const ready =
       candidate &&
       typeof candidate.perform === 'function' &&
-      typeof candidate.layers === 'function' &&
+      typeof candidate.enter === 'function' &&
       candidate.projection &&
       typeof window.iD === 'object';
     return ready ? candidate : null;
   }
 
-  function notify(ctx, message) {
-    try {
-      ctx.ui().flash.duration(3000).label(message)();
-    } catch (err) {
-      console.info('[geojson-building-picker]', message);
+  function toast(message) {
+    console.info('[building-picker]', message);
+    let box = document.getElementById('building-picker-toast');
+    if (!box) {
+      box = document.createElement('div');
+      box.id = 'building-picker-toast';
+      box.style.cssText =
+        'position:fixed;left:50%;bottom:48px;transform:translateX(-50%);z-index:99999;' +
+        'padding:8px 14px;border-radius:6px;background:#222;color:#fff;font:14px sans-serif;' +
+        'pointer-events:none;opacity:0;transition:opacity 0.2s;';
+      document.body.appendChild(box);
     }
+    box.textContent = message;
+    box.style.opacity = '1';
+    clearTimeout(box._hideTimer);
+    box._hideTimer = setTimeout(() => {
+      box.style.opacity = '0';
+    }, 3000);
   }
 
   /**
-   * @param {unknown} geometry
-   * @returns {PolygonRings[]}
+   * @param {number} lon
+   * @param {number} lat
+   * @returns {Promise<any|null>}
    */
-  function polygonsFromGeometry(geometry) {
-    if (!geometry || typeof geometry !== 'object') return [];
-    if (geometry.type === 'Polygon') return [geometry.coordinates];
-    if (geometry.type === 'MultiPolygon') return geometry.coordinates;
-    return [];
-  }
-
-  /**
-   * @param {any} geojson
-   * @returns {SourcePolygon[]}
-   */
-  function buildPolygonIndex(geojson) {
-    let features = [];
-    if (geojson && geojson.type === 'FeatureCollection') features = geojson.features || [];
-    else if (geojson && geojson.type === 'Feature') features = [geojson];
-    else if (geojson && geojson.type) features = [{ type: 'Feature', geometry: geojson, properties: {} }];
-
-    const result = [];
-    features.forEach((feature, featureIndex) => {
-      polygonsFromGeometry(feature.geometry).forEach((rings, polygonIndex) => {
-        if (!rings || !rings.length) return;
-        result.push({
-          key: `${featureIndex}:${polygonIndex}`,
-          rings,
-          props: feature.properties || {},
-        });
-      });
+  async function fetchFootprint(lon, lat) {
+    const params = new URLSearchParams({
+      where: '1=1',
+      geometry: JSON.stringify({ x: lon, y: lat, spatialReference: { wkid: 4326 } }),
+      geometryType: 'esriGeometryPoint',
+      inSR: '4326',
+      spatialRel: 'esriSpatialRelIntersects',
+      outFields: `FID,${CONFIG.heightProperty}`,
+      outSR: '4326',
+      returnGeometry: 'true',
+      f: 'geojson',
     });
-    return result;
-  }
-
-  function getPolygons(ctx) {
-    const layer = ctx.layers().layer('data');
-    const source = layer && typeof layer.geojson === 'function' ? layer.geojson() : null;
-    if (!source) return [];
-    if (source !== cachedSource) {
-      cachedSource = source;
-      cachedPolygons = buildPolygonIndex(source);
-      addedKeys.clear();
-    }
-    return cachedPolygons;
+    const response = await fetch(`${CONFIG.serviceUrl}?${params.toString()}`);
+    if (!response.ok) throw new Error(`Service answered ${response.status}`);
+    const data = await response.json();
+    const features = Array.isArray(data.features) ? data.features : [];
+    return features.find((f) => f.geometry && /Polygon/.test(f.geometry.type)) || null;
   }
 
   /**
-   * @param {Position[]} ring
-   * @param {Position} point
+   * @param {any} geometry
+   * @returns {number[][]}
    */
-  function ringContains(ring, point) {
-    const [x, y] = point;
-    let inside = false;
-    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-      const [xi, yi] = ring[i];
-      const [xj, yj] = ring[j];
-      const crosses = yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi;
-      if (crosses) inside = !inside;
-    }
-    return inside;
-  }
-
-  /**
-   * @param {PolygonRings} rings
-   * @param {Position} point
-   */
-  function polygonContains(rings, point) {
-    if (!ringContains(rings[0], point)) return false;
-    for (let i = 1; i < rings.length; i++) {
-      if (ringContains(rings[i], point)) return false;
-    }
-    return true;
+  function outerRing(geometry) {
+    if (geometry.type === 'Polygon') return geometry.coordinates[0];
+    if (geometry.type === 'MultiPolygon') return geometry.coordinates[0][0];
+    return [];
   }
 
   /**
@@ -150,39 +119,49 @@
 
   /**
    * @param {any} ctx
-   * @param {SourcePolygon} polygon
+   * @param {any} feature
    */
-  function addBuilding(ctx, polygon) {
+  function addBuilding(ctx, feature) {
     const iD = window.iD;
-    const outer = polygon.rings[0].map(([lon, lat]) => [
+    const ring = outerRing(feature.geometry).map(([lon, lat]) => [
       Number(lon.toFixed(CONFIG.precision)),
       Number(lat.toFixed(CONFIG.precision)),
     ]);
-    const first = outer[0];
-    const last = outer[outer.length - 1];
-    const open = first[0] === last[0] && first[1] === last[1] ? outer.slice(0, -1) : outer;
+    if (ring.length < 4) return null;
+    const first = ring[0];
+    const last = ring[ring.length - 1];
+    const open = first[0] === last[0] && first[1] === last[1] ? ring.slice(0, -1) : ring;
     if (open.length < 3) return null;
 
     const nodes = open.map((loc) => iD.osmNode({ loc }));
     const nodeIds = nodes.map((node) => node.id);
-    const way = iD.osmWay({ nodes: nodeIds.concat(nodeIds[0]), tags: buildTags(polygon.props) });
+    const way = iD.osmWay({
+      nodes: nodeIds.concat(nodeIds[0]),
+      tags: buildTags(feature.properties || {}),
+    });
 
     ctx.perform(
       ...nodes.map((node) => iD.actionAddEntity(node)),
       iD.actionAddEntity(way),
-      'Add building from GeoJSON layer',
+      'Add building from Rio buildings service',
     );
     ctx.enter(iD.modeSelect(ctx, [way.id]));
     return way;
   }
 
-  function insideMap(ctx, target) {
-    const mapNode = ctx.container().select('.main-map').node();
-    return Boolean(mapNode && target instanceof Node && mapNode.contains(target));
+  function mapNodeOf(ctx) {
+    return ctx.container().select('.main-map').node();
   }
 
   function shouldHandle(ctx, event) {
-    return Boolean(event[CONFIG.modifierKey]) && event.button === 0 && insideMap(ctx, event.target);
+    const mapNode = mapNodeOf(ctx);
+    return Boolean(
+      event[CONFIG.modifierKey] &&
+        event.button === 0 &&
+        mapNode &&
+        event.target instanceof Node &&
+        mapNode.contains(event.target),
+    );
   }
 
   function swallow(event) {
@@ -195,39 +174,38 @@
     if (ctx && shouldHandle(ctx, event)) swallow(event);
   }
 
-  function onClick(event) {
+  async function onClick(event) {
     const ctx = getContext();
     if (!ctx || !shouldHandle(ctx, event)) return;
     swallow(event);
+    if (busy) return;
 
-    const polygons = getPolygons(ctx);
-    if (!polygons.length) {
-      notify(ctx, 'No custom GeoJSON layer is loaded.');
-      return;
-    }
-
-    const mapNode = ctx.container().select('.main-map').node();
-    const rect = mapNode.getBoundingClientRect();
+    const rect = mapNodeOf(ctx).getBoundingClientRect();
     const loc = ctx.projection.invert([event.clientX - rect.left, event.clientY - rect.top]);
-
-    const hit = polygons.find((polygon) => polygonContains(polygon.rings, loc));
-    if (!hit) {
-      notify(ctx, 'No GeoJSON polygon under the cursor.');
-      return;
-    }
-    if (addedKeys.has(hit.key)) {
-      notify(ctx, 'This polygon was already added.');
-      return;
-    }
-
-    const way = addBuilding(ctx, hit);
-    if (!way) {
-      notify(ctx, 'Polygon has too few points.');
-      return;
-    }
-    addedKeys.add(hit.key);
-    if (hit.rings.length > 1) {
-      notify(ctx, 'Building added. Inner rings (holes) were skipped.');
+    busy = true;
+    try {
+      const feature = await fetchFootprint(loc[0], loc[1]);
+      if (!feature) {
+        toast('No building footprint at this point.');
+        return;
+      }
+      const key = String(feature.id ?? JSON.stringify(feature.geometry.coordinates[0][0]));
+      if (addedKeys.has(key)) {
+        toast('This building was already added.');
+        return;
+      }
+      const way = addBuilding(ctx, feature);
+      if (!way) {
+        toast('Footprint has too few points.');
+        return;
+      }
+      addedKeys.add(key);
+      toast('Building added.');
+    } catch (err) {
+      console.error('[building-picker]', err);
+      toast(`Request failed: ${err.message}`);
+    } finally {
+      busy = false;
     }
   }
 
@@ -237,13 +215,17 @@
     document.addEventListener('mousedown', onPointerPhase, true);
     document.addEventListener('mouseup', onPointerPhase, true);
     document.addEventListener('click', onClick, true);
-    console.info('[geojson-building-picker] ready');
+    toast('Building picker ready. Alt+click a building.');
   }
 
+  const startedAt = Date.now();
   const timer = setInterval(() => {
     if (getContext()) {
       clearInterval(timer);
       start();
+    } else if (Date.now() - startedAt > CONFIG.contextTimeoutMs) {
+      clearInterval(timer);
+      toast('Building picker could not find the iD editor context.');
     }
   }, 500);
 })();
