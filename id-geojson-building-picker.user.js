@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         iD building picker (Rio edificacoes)
 // @namespace    id-geojson-building-picker
-// @version      0.6.2
+// @version      0.7.0
 // @updateURL    https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @downloadURL  https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
-// @description  Alt+click a building in iD to fetch its footprint from the Rio de Janeiro buildings service. Updates the existing OSM building when there is one, otherwise creates it. Alt+Shift+click adds overlapping parts as building:part. Alt+Ctrl+click always creates a new building.
+// @description  Hold Alt over a building in iD or Rapid to preview its footprint from the Rio de Janeiro buildings service, then click to add or update it. Overlapping tiers become building:part in the same undo step. Alt+Shift+click only touches the outline. Alt+Ctrl+click always creates a new building.
 // @match        https://www.openstreetmap.org/id*
 // @match        https://ideditor.netlify.app/*
 // @match        https://ideditor-release.netlify.app/*
@@ -17,16 +17,26 @@
   'use strict';
 
   const CONFIG = {
+    /** Modifier that must be held while clicking: altKey, ctrlKey, shiftKey or metaKey. */
     modifierKey: 'altKey',
-    partsKey: 'shiftKey',
+    /** Extra modifier that limits the click to the building outline, without parts. */
+    outlineOnlyKey: 'shiftKey',
+    /** Extra modifier that always creates a new building instead of updating an existing one. */
     forceNewKey: 'ctrlKey',
+    /** Feature service layer queried on click. */
     serviceUrl:
       'https://services5.arcgis.com/mgrvZxGU0bSJbVld/arcgis/rest/services/Quadras_Lotes_Edificacoes/FeatureServer/0/query',
+    /** Property that holds the building height in meters. */
     heightProperty: 'ALTURA',
+    /** Property that holds the feature type, such as A101 - EDIFICACAO. */
     typeProperty: 'Tipo',
+    /** Add a height tag when the property holds a usable value. */
     addHeight: true,
+    /** Heights at or below this value are ignored. */
     minHeight: 2,
+    /** Tags used when the feature type has no entry in typeTags. */
     baseTags: { building: 'yes' },
+    /** OSM tags per feature type code, used when a new building is created. */
     typeTags: {
       A101: { building: 'yes' },
       A103: { 'building:part': 'yes' },
@@ -38,23 +48,37 @@
       A104: { 'building:part': 'yes' },
       A105: { 'building:part': 'yes' },
     },
+    /** Order in which overlapping footprints are preferred as the main building. */
     typePriority: ['A101', 'A121', 'A113', 'A119', 'A120', 'A122', 'A103', 'A104', 'A105'],
-    // Skip a low, large footprint as main building when it holds at least
-    // minBodies separate footprints that are minGain meters taller and
-    // minAreaRatio times smaller.
+    /**
+     * A footprint counts as a base or lot outline, and is skipped as the main
+     * building, when it holds footprints at least this many meters taller
+     * whose area is at most 1 / ratio of its own, and there are at least this
+     * many such footprints that do not sit inside one another.
+     */
     baseDetection: [10, 2, 2],
     // How the building outline height is handled when building parts exist.
+    // max: the outline height is raised to the tallest part, as the OSM wiki requires.
     // leave: the outline gets no height from this script and parts carry the heights.
-    // max: the outline is raised to the tallest part, as the OSM wiki recommends.
     outlineHeight: 'max',
+    /** Search radius around the cursor, in screen pixels. */
     searchRadiusPx: 12,
+    /** Upper limit for the search radius, in meters. */
     maxRadiusMeters: 15,
+    /** Existing nodes closer than this to a new vertex are kept instead of replaced. */
     reuseNodeMeters: 0.5,
+    /** Minimum and maximum footprint area relative to the existing building that may replace it. */
     replaceAreaRatio: [0.2, 5],
+    /** Coordinate decimals kept for created nodes. */
     precision: 7,
+    /** Milliseconds the context lookup keeps retrying before reporting a problem. */
     contextTimeoutMs: 30000,
   };
 
+  /**
+   * The openstreetmap.org embed keeps the editor context in a closure, so it is
+   * captured by wrapping the factory function on the global iD namespace.
+   */
   function installContextHook() {
     function wrapNamespace(namespace) {
       if (!namespace || typeof namespace !== 'object') return namespace;
@@ -92,14 +116,33 @@
   let busy = false;
 
   function wrapIdContext(raw) {
+    let batch = null;
     return {
       raw,
       lib: window.iD,
       graph: () => raw.graph(),
       history: () => raw.history(),
-      perform: (...args) => raw.perform(...args),
-      select: (ids) => raw.enter(window.iD.modeSelect(raw, ids)),
+      perform: (...args) => {
+        if (batch && batch.count++ > 0) return raw.replace(...args);
+        return raw.perform(...args);
+      },
+      /** Runs fn so that every perform inside it becomes one undo step. */
+      batch: (fn) => {
+        batch = { count: 0, select: null };
+        try {
+          fn();
+        } finally {
+          const pending = batch.select;
+          batch = null;
+          if (pending) raw.enter(window.iD.modeSelect(raw, pending));
+        }
+      },
+      select: (ids) => {
+        if (batch) batch.select = ids;
+        else raw.enter(window.iD.modeSelect(raw, ids));
+      },
       projection: raw.projection,
+      project: (loc) => raw.projection(loc),
       mapNode: () => raw.container().select('.main-map').node(),
     };
   }
@@ -107,6 +150,7 @@
   function wrapRapidContext(raw, rapid) {
     const editor = raw.systems.editor;
     const Extent = raw.viewport.visibleExtent().constructor;
+    let batch = null;
     return {
       raw,
       lib: {
@@ -121,10 +165,31 @@
         const last = args[args.length - 1];
         const annotation = typeof last === 'string' ? args.pop() : '';
         editor.perform(...args);
-        editor.commit({ annotation, selectedIDs: [] });
+        if (batch) {
+          batch.annotation = annotation || batch.annotation;
+          batch.performed = true;
+        } else {
+          editor.commit({ annotation, selectedIDs: [] });
+        }
       },
-      select: (ids) => raw.enter('select-osm', { selection: { osm: ids } }),
+      /** Runs fn so that every perform inside it becomes one undo step. */
+      batch: (fn) => {
+        batch = { annotation: '', performed: false, select: null };
+        try {
+          fn();
+        } finally {
+          const done = batch;
+          batch = null;
+          if (done.performed) editor.commit({ annotation: done.annotation, selectedIDs: [] });
+          if (done.select) raw.enter('select-osm', { selection: { osm: done.select } });
+        }
+      },
+      select: (ids) => {
+        if (batch) batch.select = ids;
+        else raw.enter('select-osm', { selection: { osm: ids } });
+      },
       projection: { invert: (point) => raw.viewport.unproject(point) },
+      project: (loc) => raw.viewport.project(loc),
       mapNode: () =>
         Array.from(document.querySelectorAll('.supersurface canvas')).find(
           (el) => el.getBoundingClientRect().width > 0,
@@ -173,8 +238,15 @@
     }, 4500);
   }
 
+  // Geometry helpers. Coordinates are [lon, lat]; local math uses meters.
+
   const METERS_PER_DEGREE = 111320;
 
+  /**
+   * @param {number[]} origin
+   * @param {number[]} point
+   * @returns {number[]}
+   */
   function toLocal(origin, point) {
     const scale = Math.cos((origin[1] * Math.PI) / 180) * METERS_PER_DEGREE;
     return [(point[0] - origin[0]) * scale, (point[1] - origin[1]) * METERS_PER_DEGREE];
@@ -234,11 +306,17 @@
     return a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3];
   }
 
+  /**
+   * @param {any} geometry
+   * @returns {number[][]}
+   */
   function outerRing(geometry) {
     if (geometry.type === 'Polygon') return geometry.coordinates[0];
     if (geometry.type === 'MultiPolygon') return geometry.coordinates[0][0];
     return [];
   }
+
+  // Source data.
 
   function typeCode(props) {
     return String(props[CONFIG.typeProperty] || '').split(' ')[0];
@@ -255,6 +333,11 @@
     return String(Math.round(raw * 10) / 10);
   }
 
+  /**
+   * @param {Record<string, unknown>} props
+   * @param {boolean} asPart
+   * @returns {Record<string, string>}
+   */
   function buildTags(props, asPart) {
     const base = asPart
       ? { 'building:part': 'yes' }
@@ -265,6 +348,11 @@
     return tags;
   }
 
+  /**
+   * @param {number[]} loc
+   * @param {number} radiusMeters
+   * @returns {Promise<any[]>}
+   */
   async function fetchCandidates(loc, radiusMeters) {
     const params = new URLSearchParams({
       where: '1=1',
@@ -289,7 +377,6 @@
       .map((feature) => {
         const ring = outerRing(feature.geometry);
         const props = feature.properties || {};
-        const contains = ringContains(ring, loc);
         return {
           key: String(feature.id ?? JSON.stringify(ring[0])),
           props,
@@ -297,15 +384,21 @@
           bounds: ringBounds(ring),
           area: ringArea(ring),
           code: typeCode(props),
-          distance: contains ? 0 : distanceToRing(ring, loc),
+          distance: 0,
         };
       });
 
-    candidates.sort(
-      (a, b) =>
-        a.distance - b.distance || priorityOf(a.code) - priorityOf(b.code) || b.area - a.area,
-    );
-    return candidates;
+    return rankCandidates(candidates, loc);
+  }
+
+  /** Recomputes distances to a point and sorts the nearest, highest priority first. */
+  function rankCandidates(candidates, loc) {
+    return candidates
+      .map((c) => ({ ...c, distance: ringContains(c.ring, loc) ? 0 : distanceToRing(c.ring, loc) }))
+      .sort(
+        (a, b) =>
+          a.distance - b.distance || priorityOf(a.code) - priorityOf(b.code) || b.area - a.area,
+      );
   }
 
   function shareInside(inner, outer) {
@@ -318,6 +411,7 @@
     return inside.length / open.length;
   }
 
+  /** Share of interior sample points of inner that fall inside outer. */
   function interiorShare(inner, outer) {
     const open = inner.ring.slice(0, -1);
     if (!open.length) return 0;
@@ -334,6 +428,10 @@
     return Number.isFinite(raw) ? raw : 0;
   }
 
+  /**
+   * A low, large footprint that holds much taller and smaller footprints is
+   * a base or lot outline, not the building itself.
+   */
   function isBase(candidate, candidates) {
     const [minGain, minAreaRatio, minBodies] = CONFIG.baseDetection;
     const taller = candidates.filter(
@@ -369,6 +467,12 @@
     );
   }
 
+  // Editing helpers.
+
+  /**
+   * @param {number[][]} ring
+   * @returns {number[][]}
+   */
   function openRing(ring) {
     const rounded = ring.map(([lon, lat]) => [
       Number(lon.toFixed(CONFIG.precision)),
@@ -379,6 +483,13 @@
     return first[0] === last[0] && first[1] === last[1] ? rounded.slice(0, -1) : rounded;
   }
 
+  /**
+   * Points that lie inside the footprint, used to look for an existing building
+   * even when the click itself landed just outside it.
+   * @param {any} candidate
+   * @param {number[]} loc
+   * @returns {number[][]}
+   */
   function representativePoints(candidate, loc) {
     const open = candidate.ring.slice(0, -1);
     if (!open.length) return [];
@@ -390,6 +501,12 @@
       .slice(0, 12);
   }
 
+  /**
+   * @param {any} ctx
+   * @param {number[] | number[][]} target One point, or a list of points tried in order.
+   * @param {(tags: Record<string, string>) => boolean} predicate
+   * @returns {{ way: any, ring: number[][] } | null}
+   */
   function findExistingWay(ctx, target, predicate, ringTest) {
     const iD = (ctx && ctx.lib) || window.iD;
     const points = typeof target[0] === 'number' ? [target] : target;
@@ -422,6 +539,13 @@
     return findExistingWay(ctx, target, (tags) => Boolean(tags.building) && tags.building !== 'no');
   }
 
+  /**
+   * Overlapping footprints that are not yet mapped as a building part in the edit.
+   * @param {any} ctx
+   * @param {any} primary
+   * @param {any[]} candidates
+   * @returns {any[]}
+   */
   function pendingParts(ctx, primary, candidates) {
     return overlappingParts(primary, candidates).filter((part) => !isMappedPart(ctx, part));
   }
@@ -439,6 +563,14 @@
     };
   }
 
+  /**
+   * Replaces the outline of an existing way while keeping its id, tags and nodes
+   * that already match the new outline, so shared vertices stay connected.
+   * @param {any} ctx
+   * @param {any} existing
+   * @param {any} candidate
+   * @returns {Function | null}
+   */
   function replaceGeometryAction(ctx, existing, candidate, skipHeight) {
     const iD = (ctx && ctx.lib) || window.iD;
     const open = openRing(candidate.ring);
@@ -500,6 +632,8 @@
     const b = ctx.projection.invert([x + 1, y]);
     return distanceMeters(a, b);
   }
+
+  // Event handling.
 
   function mapNodeOf(ctx) {
     return ctx.mapNode();
@@ -629,16 +763,20 @@
     );
   }
 
-  function updateOrCreate(ctx, loc, primary, candidates, forceNew) {
+  /**
+   * @returns {boolean} true when the outline was changed or created
+   */
+  function updateOrCreate(ctx, loc, primary, candidates, forceNew, partsAreAdded) {
     const iD = (ctx && ctx.lib) || window.iD;
     const existing = forceNew
       ? null
       : findExistingBuilding(ctx, representativePoints(primary, loc));
     const parts = pendingParts(ctx, primary, candidates);
     const skipHeight = CONFIG.outlineHeight !== 'max' && parts.length > 0;
-    const hint = parts.length
-      ? ` ${parts.length} overlapping part(s): Alt+Shift+click to add.`
-      : '';
+    const hint =
+      parts.length && !partsAreAdded
+        ? ` ${parts.length} overlapping part(s) not added: Alt+click adds them.`
+        : '';
 
     if (existing) {
       const ratio = primary.area / ringArea(existing.ring);
@@ -648,17 +786,17 @@
           'Existing building here differs a lot in size from the footprint. Nothing changed. ' +
             'Use Alt+Ctrl+click to create a new one.',
         );
-        return;
+        return false;
       }
       const action = replaceGeometryAction(ctx, existing.way, primary, skipHeight);
       if (!action) {
         toast('Footprint has too few points.');
-        return;
+        return false;
       }
       ctx.perform(action, 'Update building outline from Rio buildings service');
       ctx.select([existing.way.id]);
       toast(`Updated the existing building outline.${hint}`);
-      return;
+      return true;
     }
 
     const outlineTags = buildTags(primary.props, false);
@@ -666,11 +804,12 @@
     const built = newBuildingActions(ctx, primary, outlineTags);
     if (!built) {
       toast('Footprint has too few points.');
-      return;
+      return false;
     }
     ctx.perform(...built.actions, 'Add building from Rio buildings service');
     ctx.select([built.wayId]);
     toast(`Building added (${describe(primary)}).${hint}`);
+    return true;
   }
 
   async function onClick(event) {
@@ -678,6 +817,7 @@
     if (!ctx || !shouldHandle(ctx, event)) return;
     swallow(event);
     if (busy) return;
+    hidePreview();
 
     const rect = mapNodeOf(ctx).getBoundingClientRect();
     const x = event.clientX - rect.left;
@@ -697,26 +837,242 @@
         return;
       }
       const primary = choosePrimary(nearby, candidates);
-      if (event[CONFIG.partsKey]) {
-        addParts(ctx, primary, candidates);
-      } else {
-        updateOrCreate(ctx, loc, primary, candidates, Boolean(event[CONFIG.forceNewKey]));
-      }
+      const withParts = !event[CONFIG.outlineOnlyKey];
+      const hasParts = withParts && pendingParts(ctx, primary, candidates).length > 0;
+      ctx.batch(() => {
+        const done = updateOrCreate(
+          ctx,
+          loc,
+          primary,
+          candidates,
+          Boolean(event[CONFIG.forceNewKey]),
+          hasParts,
+        );
+        if (done && hasParts) addParts(ctx, primary, candidates);
+      });
     } catch (err) {
       console.error('[building-picker]', err);
       toast(`Request failed: ${err.message}`);
     } finally {
       busy = false;
+      hover.cache = null;
+      if (hover.inMap && event[CONFIG.modifierKey]) schedulePreview();
+    }
+  }
+
+  // Hover preview. While the modifier is held, the footprint under the cursor
+  // and its overlapping tiers are drawn over the map, before anything is clicked.
+
+  const PREVIEW_COLORS = ['#ff9f0a', '#bf5af2', '#ff375f', '#30d158', '#64d2ff'];
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+
+  const hover = {
+    x: 0,
+    y: 0,
+    inMap: false,
+    cache: null,
+    target: null,
+    timer: 0,
+    sequence: 0,
+    frame: 0,
+    svg: null,
+    label: null,
+  };
+
+  function ensurePreviewElements() {
+    if (hover.svg) return;
+    const style = document.createElement('style');
+    style.textContent =
+      'html.building-picker-armed, html.building-picker-armed * { cursor: copy !important; }';
+    document.head.appendChild(style);
+    hover.svg = document.createElementNS(SVG_NS, 'svg');
+    hover.svg.id = 'building-picker-preview';
+    hover.svg.style.cssText =
+      'position:fixed;left:0;top:0;width:0;height:0;overflow:hidden;z-index:99990;pointer-events:none;display:none;';
+    document.body.appendChild(hover.svg);
+    hover.label = document.createElement('div');
+    hover.label.id = 'building-picker-label';
+    hover.label.style.cssText =
+      'position:fixed;z-index:99991;pointer-events:none;display:none;padding:4px 8px;' +
+      'border-radius:4px;background:rgba(20,20,20,0.88);color:#fff;font:12px/1.35 sans-serif;white-space:pre;';
+    document.body.appendChild(hover.label);
+  }
+
+  function hidePreview() {
+    clearTimeout(hover.timer);
+    hover.sequence += 1;
+    hover.target = null;
+    cancelAnimationFrame(hover.frame);
+    hover.frame = 0;
+    if (!hover.svg) return;
+    hover.svg.style.display = 'none';
+    hover.label.style.display = 'none';
+    document.documentElement.classList.remove('building-picker-armed');
+  }
+
+  function previewAction(ctx, target) {
+    const { primary, candidates, loc } = target;
+    const existing = findExistingBuilding(ctx, representativePoints(primary, loc));
+    const parts = pendingParts(ctx, primary, candidates).length;
+    const base = existing ? 'Click: update outline' : 'Click: add building';
+    return parts ? `${base} + ${parts} part(s)` : base;
+  }
+
+  function drawPreview() {
+    hover.frame = 0;
+    const ctx = getContext();
+    const target = hover.target;
+    if (!ctx || !target || !hover.svg) return;
+    const rect = mapNodeOf(ctx).getBoundingClientRect();
+    // The overlay covers exactly the map, so shapes never spill over the side panel.
+    hover.svg.style.left = `${rect.left}px`;
+    hover.svg.style.top = `${rect.top}px`;
+    hover.svg.style.width = `${rect.width}px`;
+    hover.svg.style.height = `${rect.height}px`;
+    const toPoints = (ring) =>
+      ring
+        .map((p) => {
+          const [x, y] = ctx.project(p);
+          return `${x.toFixed(1)},${y.toFixed(1)}`;
+        })
+        .join(' ');
+    while (hover.svg.firstChild) hover.svg.removeChild(hover.svg.firstChild);
+    const shapes = [
+      ...target.parts.map((part, i) => ({ part, color: PREVIEW_COLORS[i % PREVIEW_COLORS.length], width: 2, fill: 0.18 })),
+      { part: target.primary, color: '#0a84ff', width: 3, fill: 0.28 },
+    ];
+    shapes.forEach(({ part, color, width, fill }) => {
+      const polygon = document.createElementNS(SVG_NS, 'polygon');
+      polygon.setAttribute('points', toPoints(part.ring));
+      polygon.setAttribute('fill', color);
+      polygon.setAttribute('fill-opacity', String(fill));
+      polygon.setAttribute('stroke', color);
+      polygon.setAttribute('stroke-width', String(width));
+      polygon.setAttribute('stroke-linejoin', 'round');
+      hover.svg.appendChild(polygon);
+    });
+    hover.svg.style.display = 'block';
+    hover.label.textContent = target.text;
+    hover.label.style.display = 'block';
+    hover.label.style.left = `${hover.x + 16}px`;
+    hover.label.style.top = `${hover.y + 18}px`;
+    document.documentElement.classList.add('building-picker-armed');
+    hover.frame = requestAnimationFrame(drawPreview);
+  }
+
+  async function refreshPreview() {
+    const ctx = getContext();
+    if (!ctx || !hover.inMap || busy) return;
+    const sequence = ++hover.sequence;
+    const rect = mapNodeOf(ctx).getBoundingClientRect();
+    const x = hover.x - rect.left;
+    const y = hover.y - rect.top;
+    const loc = ctx.projection.invert([x, y]);
+    try {
+      if (!hover.cache || distanceMeters(hover.cache.loc, loc) > 3) {
+        const list = await fetchCandidates(loc, CONFIG.maxRadiusMeters);
+        if (sequence !== hover.sequence) return;
+        hover.cache = { loc, list };
+      }
+      const candidates = rankCandidates(hover.cache.list, loc);
+      const radius = Math.min(
+        Math.max(CONFIG.searchRadiusPx * metersPerPixel(ctx, x, y), 0.5),
+        CONFIG.maxRadiusMeters,
+      );
+      const nearby = candidates.filter((c) => c.distance <= radius + 0.05);
+      if (!nearby.length) {
+        hover.target = null;
+        hidePreviewShapes();
+        return;
+      }
+      const primary = choosePrimary(nearby, candidates);
+      const parts = overlappingParts(primary, candidates);
+      const target = { loc, primary, candidates, parts };
+      target.text = `${describe(primary)}\n${previewAction(ctx, target)}`;
+      hover.target = target;
+      if (!hover.frame) hover.frame = requestAnimationFrame(drawPreview);
+    } catch (err) {
+      console.warn('[building-picker] preview failed', err);
+    }
+  }
+
+  function hidePreviewShapes() {
+    cancelAnimationFrame(hover.frame);
+    hover.frame = 0;
+    if (!hover.svg) return;
+    hover.svg.style.display = 'none';
+    hover.label.style.display = 'none';
+    document.documentElement.classList.remove('building-picker-armed');
+  }
+
+  function schedulePreview() {
+    clearTimeout(hover.timer);
+    hover.timer = setTimeout(refreshPreview, 90);
+  }
+
+  function updateHover(event) {
+    const ctx = getContext();
+    if (!ctx) return;
+    hover.x = event.clientX;
+    hover.y = event.clientY;
+    const mapNode = mapNodeOf(ctx);
+    hover.inMap = Boolean(
+      mapNode && event.target instanceof Node && mapNode.contains(event.target),
+    );
+    if (event[CONFIG.modifierKey] && hover.inMap && !busy) {
+      ensurePreviewElements();
+      schedulePreview();
+    } else {
+      hidePreview();
+    }
+  }
+
+  function onKey(event) {
+    const modifier = CONFIG.modifierKey.replace('Key', '');
+    const isModifier = event.key && event.key.toLowerCase() === modifier;
+    if (!isModifier) return;
+    if (event.type === 'keydown' && hover.inMap && !busy) {
+      ensurePreviewElements();
+      schedulePreview();
+    } else if (event.type === 'keyup') {
+      hidePreview();
     }
   }
 
   function start() {
+    document.addEventListener('pointermove', updateHover, true);
+    document.addEventListener('keydown', onKey, true);
+    document.addEventListener('keyup', onKey, true);
+    window.addEventListener('blur', hidePreview);
     document.addEventListener('pointerdown', onPointerPhase, true);
     document.addEventListener('pointerup', onPointerPhase, true);
     document.addEventListener('mousedown', onPointerPhase, true);
     document.addEventListener('mouseup', onPointerPhase, true);
     document.addEventListener('click', onClick, true);
-    toast('Building picker ready. Alt+click: building. Alt+Shift: parts. Alt+Ctrl: force new.');
+    toast('Building picker ready. Hold Alt to preview, click to add. Alt+Shift: outline only. Alt+Ctrl: force new.');
+  }
+
+  if (window.__buildingPickerExpose) {
+    window.__buildingPickerApi = {
+      CONFIG,
+      ringContains,
+      ringArea,
+      distanceToRing,
+      buildTags,
+      heightValue,
+      openRing,
+      overlappingParts,
+      choosePrimary,
+      partTags,
+      supportOf,
+      isMappedPart,
+      isBase,
+      newBuildingActions,
+      replaceGeometryAction,
+      findExistingBuilding,
+      representativePoints,
+      pendingParts,
+    };
   }
 
   const startedAt = Date.now();
