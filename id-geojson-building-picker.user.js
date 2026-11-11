@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         iD building picker (Rio edificacoes)
 // @namespace    id-geojson-building-picker
-// @version      0.8.0
+// @version      0.8.1
 // @updateURL    https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @downloadURL  https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @description  Hold Alt over a building in iD or Rapid to preview its footprint from the Rio de Janeiro buildings service, then click to add it. A footprint inside an existing building becomes a building:part of it, tiers on top become parts, and new vertices connect to nodes and edges already there. Alt+Ctrl+click always creates a new building.
@@ -55,6 +55,9 @@
      * many such footprints that do not sit inside one another.
      */
     baseDetection: [10, 2, 2],
+    // With a single taller body, the low footprint must be at least this many times
+    // larger than that body to count as a base.
+    singleBodyAreaRatio: 3,
     // A footprint detected as a base or lot (a yard holding taller buildings) is added
     // alone when it is the one under the cursor, and never as a part of the buildings
     // standing on it. What you point at is what gets added.
@@ -457,7 +460,13 @@
             shareInside(one, other) >= 0.8,
         ),
     );
-    return separate.length >= minBodies;
+    if (separate.length >= minBodies) return true;
+    // A single much taller body that stands on a low footprint several times its size
+    // is a tower on a podium or roof, so the low footprint is not the building either.
+    return (
+      separate.length >= 1 &&
+      separate.every((one) => candidate.area >= one.area * CONFIG.singleBodyAreaRatio)
+    );
   }
 
   function choosePrimary(pool, all) {
