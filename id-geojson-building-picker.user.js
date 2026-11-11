@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         iD building picker (Rio edificacoes)
 // @namespace    id-geojson-building-picker
-// @version      0.9.10
+// @version      0.10.0
 // @updateURL    https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @downloadURL  https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @description  Hold Alt over a building in iD or Rapid to preview its footprint from the Rio de Janeiro buildings service, then click to add it. A footprint inside an existing building becomes a building:part of it, tiers on top become parts, and new vertices connect to nodes and edges already there. Alt+Ctrl+click always creates a new building. Alt+right click opens the editor's own context menu to add one footprint at a time.
@@ -802,15 +802,17 @@
     return ctx.mapNode();
   }
 
-  function shouldHandle(ctx, event) {
+  /** True when the event target is the map. Rapid can put events on the wrapper div instead of the canvas. */
+  function overMap(ctx, target) {
+    if (!(target instanceof Node)) return false;
     const mapNode = mapNodeOf(ctx);
-    return Boolean(
-      event[CONFIG.modifierKey] &&
-        event.button === 0 &&
-        mapNode &&
-        event.target instanceof Node &&
-        mapNode.contains(event.target),
-    );
+    if (mapNode && mapNode.contains(target)) return true;
+    const wrapper = target instanceof Element ? target.closest('.main-map') : null;
+    return Boolean(wrapper);
+  }
+
+  function shouldHandle(ctx, event) {
+    return Boolean(event[CONFIG.modifierKey] && event.button === 0 && overMap(ctx, event.target));
   }
 
   function swallow(event) {
@@ -820,14 +822,7 @@
 
   /** Alt + right button on the map: opens the list of footprints to choose from. */
   function isChoiceGesture(ctx, event) {
-    const mapNode = mapNodeOf(ctx);
-    return Boolean(
-      event[CONFIG.modifierKey] &&
-        event.button === 2 &&
-        mapNode &&
-        event.target instanceof Node &&
-        mapNode.contains(event.target),
-    );
+    return Boolean(event[CONFIG.modifierKey] && event.button === 2 && overMap(ctx, event.target));
   }
 
   function onPointerPhase(event) {
@@ -1294,7 +1289,7 @@
    * One building around the footprints, with a part for each of them and for what stands
    * on them: the way a single church or school with several bodies is mapped.
    */
-  function addAsGroup(ctx, bases, candidates) {
+  function addAsGroup(ctx, bases, candidates, flat = false) {
     let outline = bases[0].ring;
     for (const base of bases.slice(1)) {
       outline = outline && ringUnion(outline, base.ring);
@@ -1316,6 +1311,11 @@
       return;
     }
     ctx.perform(...built.actions, 'Add building from Rio buildings service');
+    if (flat) {
+      ctx.select([built.wayId]);
+      toast(`Building added${tags.height ? `, ${tags.height} m` : ''}.`);
+      return;
+    }
     const result = addPartsTo(ctx, built.wayId, parts, (item) => partTags(item, parts), null, top);
     if (!result) {
       toast('Building added.');
@@ -1541,10 +1541,7 @@
     hover.x = event.clientX;
     hover.y = event.clientY;
     if (menuState) return;
-    const mapNode = mapNodeOf(ctx);
-    hover.inMap = Boolean(
-      mapNode && event.target instanceof Node && mapNode.contains(event.target),
-    );
+    hover.inMap = overMap(ctx, event.target);
     if (event[CONFIG.modifierKey] && hover.inMap && !busy) {
       ensurePreviewElements();
       schedulePreview();
@@ -1857,6 +1854,466 @@
     }
   }
 
+  // Pick mode: a panel to choose which footprints go and how they are mapped, with the
+  // final result previewed on the map before anything is applied.
+
+  const STRUCTURES = [
+    ['parts', 'One building with parts'],
+    ['single', 'One building, no parts'],
+    ['separate', 'Separate buildings'],
+  ];
+
+  const picker = {
+    on: false,
+    loc: null,
+    candidates: [],
+    items: [],
+    checked: new Set(),
+    structure: 'parts',
+    replace: true,
+    focus: null,
+    layout: null,
+    button: null,
+    panel: null,
+    svg: null,
+    frame: 0,
+    down: null,
+    armed: false,
+    busy: false,
+  };
+
+  function pickerInPanel(event) {
+    return event.target instanceof Element && Boolean(event.target.closest('#building-picker-panel, #building-picker-toggle'));
+  }
+
+  function pickerSelected() {
+    return picker.items.filter((item) => picker.checked.has(item.key));
+  }
+
+  /** The selected footprints that nothing selected stands below. */
+  function pickerLowest(selected) {
+    return selected.filter(
+      (item) => !selected.some((other) => other.key !== item.key && stackAbove(other, selected).some((above) => above.key === item.key)),
+    );
+  }
+
+  /** What would be mapped for the current choices: shapes to draw and what to apply. */
+  function pickerLayout(ctx) {
+    const selected = pickerSelected();
+    const result = { selected, shapes: [], notes: [], ok: false, summary: '', existing: null, removable: 0, lowest: [] };
+    if (!selected.length) {
+      result.notes.push('Select at least one footprint.');
+      return result;
+    }
+    const lowest = pickerLowest(selected);
+    result.lowest = lowest;
+    const unionOf = (items) => {
+      let ring = items[0].ring;
+      for (const item of items.slice(1)) ring = ring && ringUnion(ring, item.ring);
+      return ring;
+    };
+    const tallest = Math.max(...selected.map(heightOf));
+    const tag = (item) => {
+      const height = heightValue(item.props);
+      const support = supportOf(item, selected);
+      return `${height ? `${height} m` : 'n/a'}${support && heightOf(support) >= 0.5 ? ` from ${roundedHeight(support)}` : ''}`;
+    };
+
+    const plain = (item) => `${heightValue(item.props) || 'n/a'} m`;
+    if (lowest.length === 1) {
+      const plan = classify(ctx, picker.loc, lowest[0], false);
+      if (plan.outline) {
+        result.existing = { kind: plan.kind, ring: ctx.graph().childNodes(plan.outline).map((node) => node.loc) };
+        result.removable = partsInside(ctx, plan.outline).length;
+      }
+    }
+
+    if (picker.structure === 'separate') {
+      let count = 0;
+      for (const base of lowest) {
+        const tiers = stackAbove(base, selected);
+        if (tiers.length > 1) {
+          result.notes.push('More than one part on a footprint: choose "with parts" or "no parts".');
+          return result;
+        }
+        if (tiers.length === 1) {
+          const rest = ringDifference(base.ring, tiers[0].ring);
+          if (!rest) {
+            result.notes.push('The part is not against the edge, so it cannot be a separate building.');
+            return result;
+          }
+          result.shapes.push({ role: 'building', ring: rest, label: plain(base) }, { role: 'building', ring: tiers[0].ring, label: plain(tiers[0]) });
+          count += 2;
+        } else {
+          result.shapes.push({ role: 'building', ring: base.ring, label: plain(base) });
+          count += 1;
+        }
+      }
+      result.summary = `${count} building${count === 1 ? '' : 's'}`;
+      result.ok = true;
+      return result;
+    }
+
+    const outline = lowest.length === 1 ? lowest[0].ring : unionOf(lowest);
+    if (!outline) {
+      result.notes.push('The footprints do not share a wall, so they cannot have one outline.');
+      return result;
+    }
+    result.shapes.push({ role: 'outline', ring: outline, label: `${Math.round(tallest * 10) / 10} m` });
+    if (picker.structure === 'parts' && selected.length > 1) {
+      selected.forEach((item) => result.shapes.push({ role: 'part', ring: item.ring, label: tag(item) }));
+      result.summary = `1 building, ${selected.length} parts`;
+    } else {
+      result.summary = '1 building';
+    }
+    result.ok = true;
+    return result;
+  }
+
+  function pickerApply(given) {
+    const ctx = given || getContext();
+    if (!ctx || !picker.layout || !picker.layout.ok) return;
+    const { selected, lowest, existing } = picker.layout;
+    const replace = Boolean(existing) && picker.replace;
+    const candidates = picker.candidates;
+    ctx.batch(() => {
+      if (picker.structure === 'separate') {
+        lowest.forEach((base) => {
+          const tiers = stackAbove(base, selected);
+          if (tiers.length === 1) addAsTwoBuildings(ctx, base, tiers[0]);
+          else addFootprint(ctx, picker.loc, base, candidates, false, [], replace);
+        });
+        return;
+      }
+      const flat = picker.structure === 'single';
+      if (lowest.length === 1) {
+        const tiers = selected.filter((item) => item.key !== lowest[0].key);
+        addFootprint(ctx, picker.loc, lowest[0], candidates, false, tiers, replace, flat);
+      } else {
+        addAsGroup(ctx, lowest, selected, flat);
+      }
+    });
+    pickerClearSet();
+  }
+
+  function pickerClearSet() {
+    picker.items = [];
+    picker.checked = new Set();
+    picker.layout = null;
+    picker.focus = null;
+    pickerRender();
+    pickerDrawOnce();
+  }
+
+  async function pickerLoad(ctx, x, y) {
+    if (picker.busy) return;
+    picker.busy = true;
+    try {
+      const loc = ctx.projection.invert([x, y]);
+      const radius = Math.min(Math.max(CONFIG.searchRadiusPx * metersPerPixel(ctx, x, y), 0.5), CONFIG.maxRadiusMeters);
+      const candidates = await fetchCandidates(loc, CONFIG.maxRadiusMeters);
+      const nearby = candidates.filter((c) => c.distance <= radius + 0.05);
+      if (!nearby.length) {
+        toast('No building footprint near this point.');
+        return;
+      }
+      const primary = choosePrimary(nearby, candidates);
+      const preset = [primary, ...overlappingParts(primary, candidates)];
+      const related = candidates.filter((c) => nearby.some((n) => boundsOverlap(n.bounds, c.bounds)));
+      const items = [...preset];
+      related.forEach((item) => {
+        if (!items.some((known) => known.key === item.key)) items.push(item);
+      });
+      picker.items = items
+        .slice(0, 14)
+        .sort((a, b) => (Math.abs(heightOf(a) - heightOf(b)) > 0.05 ? heightOf(a) - heightOf(b) : b.area - a.area));
+      picker.checked = new Set(preset.map((item) => item.key));
+      picker.loc = loc;
+      picker.candidates = candidates;
+      picker.structure = 'parts';
+      picker.replace = true;
+      pickerRefresh();
+    } catch (err) {
+      console.error('[building-picker]', err);
+      toast(`Request failed: ${err.message}`);
+    } finally {
+      picker.busy = false;
+    }
+  }
+
+  function pickerRefresh() {
+    const ctx = getContext();
+    picker.layout = ctx && picker.items.length ? pickerLayout(ctx) : null;
+    pickerRender();
+    pickerDrawOnce();
+  }
+
+  function pickerEnsureUi() {
+    if (picker.panel) return;
+    const style = document.createElement('style');
+    style.textContent =
+      '#building-picker-toggle{position:fixed;z-index:99996;padding:6px 10px;border:0;border-radius:4px;background:#222;color:#fff;font:13px sans-serif;cursor:pointer;opacity:.9}' +
+      '#building-picker-toggle.on{background:#0a84ff}' +
+      '#building-picker-panel{position:fixed;z-index:99996;width:290px;max-height:62vh;overflow:auto;padding:10px;border-radius:6px;background:rgba(24,24,24,.94);color:#fff;font:13px/1.4 sans-serif;display:none}' +
+      '#building-picker-panel label{display:flex;gap:6px;align-items:center;padding:2px 0;cursor:pointer}' +
+      '#building-picker-panel .bp-row:hover{background:rgba(255,255,255,.1)}' +
+      '#building-picker-panel .bp-head{font-weight:bold;margin:8px 0 2px}' +
+      '#building-picker-panel .bp-note{color:#ffb340;margin:4px 0}' +
+      '#building-picker-panel .bp-sum{margin:8px 0;color:#9ae59a}' +
+      '#building-picker-panel button{margin-right:6px;padding:5px 10px;border:0;border-radius:4px;background:#0a84ff;color:#fff;cursor:pointer}' +
+      '#building-picker-panel button.alt{background:#555}' +
+      '#building-picker-panel button:disabled{opacity:.4;cursor:default}' +
+      'html.building-picker-mode .main-map, html.building-picker-mode .main-map *{cursor:crosshair !important}';
+    document.head.appendChild(style);
+    picker.button = document.createElement('button');
+    picker.button.id = 'building-picker-toggle';
+    picker.button.textContent = 'Building picker';
+    picker.button.addEventListener('click', () => pickerSetMode(!picker.on));
+    document.body.appendChild(picker.button);
+    picker.panel = document.createElement('div');
+    picker.panel.id = 'building-picker-panel';
+    document.body.appendChild(picker.panel);
+    picker.svg = document.createElementNS(SVG_NS, 'svg');
+    picker.svg.id = 'building-picker-overlay';
+    picker.svg.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;overflow:hidden;z-index:99989;pointer-events:none;display:none;';
+    document.body.appendChild(picker.svg);
+  }
+
+  function pickerPlace() {
+    const ctx = getContext();
+    if (!ctx || !picker.button) return;
+    // The map canvas can be larger than the visible area (Rapid overscans it), so clamp to the viewport.
+    const rect = mapNodeOf(ctx).getBoundingClientRect();
+    const left = Math.max(rect.left, 0) + 10;
+    const top = Math.max(rect.top, 0) + 10;
+    picker.button.style.left = `${left}px`;
+    picker.button.style.top = `${top}px`;
+    picker.panel.style.left = `${left}px`;
+    picker.panel.style.top = `${top + 38}px`;
+  }
+
+  function pickerSetMode(on) {
+    pickerEnsureUi();
+    picker.on = on;
+    picker.button.classList.toggle('on', on);
+    picker.button.textContent = on ? 'Building picker: on' : 'Building picker';
+    document.documentElement.classList.toggle('building-picker-mode', on);
+    if (on) {
+      hidePreview();
+      toast('Building picker on. Click a building to choose its footprints. Shift+click toggles one. Esc leaves.');
+    } else {
+      pickerClearSet();
+    }
+    pickerPlace();
+    pickerRender();
+  }
+
+  function pickerRender() {
+    if (!picker.panel) return;
+    const panel = picker.panel;
+    if (!picker.on || !picker.items.length) {
+      panel.style.display = 'none';
+      return;
+    }
+    pickerPlace();
+    panel.style.display = 'block';
+    panel.textContent = '';
+    const layout = picker.layout;
+    const add = (tagName, className, text) => {
+      const node = document.createElement(tagName);
+      if (className) node.className = className;
+      if (text !== undefined) node.textContent = text;
+      panel.appendChild(node);
+      return node;
+    };
+    add('div', 'bp-head', 'Footprints');
+    picker.items.forEach((item, index) => {
+      const row = document.createElement('label');
+      row.className = 'bp-row';
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.checked = picker.checked.has(item.key);
+      box.addEventListener('change', () => {
+        if (box.checked) picker.checked.add(item.key);
+        else picker.checked.delete(item.key);
+        pickerRefresh();
+      });
+      const swatch = document.createElement('span');
+      swatch.style.cssText = `width:10px;height:10px;border-radius:2px;background:${PREVIEW_COLORS[index % PREVIEW_COLORS.length]}`;
+      const height = heightValue(item.props);
+      const text = document.createElement('span');
+      text.textContent = `${height ? `${height} m` : 'n/a'} · ${item.code} · ${Math.round(item.area)} m²`;
+      row.append(box, swatch, text);
+      row.addEventListener('mouseenter', () => {
+        picker.focus = item.key;
+        pickerDrawOnce();
+      });
+      row.addEventListener('mouseleave', () => {
+        picker.focus = null;
+        pickerDrawOnce();
+      });
+      panel.appendChild(row);
+    });
+    add('div', 'bp-head', 'Result');
+    STRUCTURES.forEach(([value, label]) => {
+      const row = document.createElement('label');
+      const radio = document.createElement('input');
+      radio.type = 'radio';
+      radio.name = 'building-picker-structure';
+      radio.checked = picker.structure === value;
+      radio.addEventListener('change', () => {
+        picker.structure = value;
+        pickerRefresh();
+      });
+      const text = document.createElement('span');
+      text.textContent = label;
+      row.append(radio, text);
+      panel.appendChild(row);
+    });
+    if (layout && layout.existing) {
+      const row = document.createElement('label');
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.checked = picker.replace;
+      box.addEventListener('change', () => {
+        picker.replace = box.checked;
+        pickerRefresh();
+      });
+      const text = document.createElement('span');
+      text.textContent = `Replace the building here${layout.removable ? ` (removes ${layout.removable} part${layout.removable === 1 ? '' : 's'})` : ''}`;
+      row.append(box, text);
+      panel.appendChild(row);
+    }
+    if (layout) layout.notes.forEach((note) => add('div', 'bp-note', note));
+    if (layout && layout.ok) add('div', 'bp-sum', layout.summary);
+    const buttons = add('div');
+    const apply = document.createElement('button');
+    apply.textContent = 'Apply';
+    apply.disabled = !(layout && layout.ok);
+    apply.addEventListener('click', () => pickerApply());
+    const clear = document.createElement('button');
+    clear.className = 'alt';
+    clear.textContent = 'Clear';
+    clear.addEventListener('click', pickerClearSet);
+    buttons.append(apply, clear);
+  }
+
+  function pickerDrawOnce() {
+    cancelAnimationFrame(picker.frame);
+    picker.frame = 0;
+    pickerDraw();
+  }
+
+  function pickerDraw() {
+    picker.frame = 0;
+    const ctx = getContext();
+    if (!ctx || !picker.svg) return;
+    if (!picker.on || !picker.items.length) {
+      picker.svg.style.display = 'none';
+      return;
+    }
+    const rect = mapNodeOf(ctx).getBoundingClientRect();
+    Object.assign(picker.svg.style, { left: `${rect.left}px`, top: `${rect.top}px`, width: `${rect.width}px`, height: `${rect.height}px`, display: 'block' });
+    while (picker.svg.firstChild) picker.svg.removeChild(picker.svg.firstChild);
+    const points = (ring) => ring.map((p) => ctx.project(p).map((v) => v.toFixed(1)).join(',')).join(' ');
+    const polygon = (ring, color, width, fill, dash) => {
+      const node = document.createElementNS(SVG_NS, 'polygon');
+      node.setAttribute('points', points(ring));
+      node.setAttribute('fill', color);
+      node.setAttribute('fill-opacity', String(fill));
+      node.setAttribute('stroke', color);
+      node.setAttribute('stroke-width', String(width));
+      node.setAttribute('stroke-linejoin', 'round');
+      if (dash) node.setAttribute('stroke-dasharray', dash);
+      picker.svg.appendChild(node);
+    };
+    const label = (ring, text) => {
+      const open = ring.slice(0, -1);
+      const centre = [open.reduce((s, p) => s + p[0], 0) / open.length, open.reduce((s, p) => s + p[1], 0) / open.length];
+      const [x, y] = ctx.project(centre);
+      const node = document.createElementNS(SVG_NS, 'text');
+      node.setAttribute('x', x.toFixed(1));
+      node.setAttribute('y', y.toFixed(1));
+      node.setAttribute('text-anchor', 'middle');
+      node.setAttribute('font-size', '12');
+      node.setAttribute('font-family', 'sans-serif');
+      node.setAttribute('fill', '#fff');
+      node.setAttribute('stroke', '#000');
+      node.setAttribute('stroke-width', '3');
+      node.setAttribute('paint-order', 'stroke');
+      node.textContent = text;
+      picker.svg.appendChild(node);
+    };
+    picker.items.filter((item) => !picker.checked.has(item.key)).forEach((item) => polygon(item.ring, '#9a9a9a', 1.5, 0.05, '4 4'));
+    const layout = picker.layout;
+    if (layout && layout.existing && picker.replace) polygon(layout.existing.ring, '#ff453a', 3, 0.1, '7 5');
+    if (layout) {
+      const order = { building: 0, part: 1, outline: 2 };
+      let part = 0;
+      [...layout.shapes].sort((a, b) => order[a.role] - order[b.role]).forEach((shape) => {
+        if (shape.role === 'outline') polygon(shape.ring, '#0a84ff', 3.5, 0.1);
+        else if (shape.role === 'part') polygon(shape.ring, PREVIEW_COLORS[part++ % PREVIEW_COLORS.length], 2, 0.22);
+        else polygon(shape.ring, PREVIEW_COLORS[part++ % PREVIEW_COLORS.length], 3, 0.25);
+      });
+      layout.shapes.forEach((shape) => label(shape.ring, shape.label));
+    }
+    const focused = picker.items.find((item) => item.key === picker.focus);
+    if (focused) polygon(focused.ring, '#ffffff', 4, 0.15);
+    picker.frame = requestAnimationFrame(pickerDraw);
+  }
+
+  function pickerOnPointer(event) {
+    const ctx = getContext();
+    if (!ctx || !picker.on || event.altKey || event.ctrlKey || event.metaKey) return;
+    const mapNode = mapNodeOf(ctx);
+    const inMap = overMap(ctx, event.target) && !pickerInPanel(event);
+    if (event.type === 'pointerdown') {
+      picker.down = inMap && event.button === 0 ? { x: event.clientX, y: event.clientY } : null;
+      return;
+    }
+    if (event.type === 'pointerup') {
+      const down = picker.down;
+      picker.down = null;
+      if (!down || !inMap || Math.hypot(event.clientX - down.x, event.clientY - down.y) > 5) return;
+      picker.armed = true;
+      setTimeout(() => (picker.armed = false), 500);
+      swallow(event);
+      event.stopImmediatePropagation();
+      const rect = mapNode.getBoundingClientRect();
+      const x = event.clientX - rect.left;
+      const y = event.clientY - rect.top;
+      if (event.shiftKey && picker.items.length) {
+        const here = ctx.projection.invert([x, y]);
+        const hit = picker.items.filter((item) => ringContains(item.ring, here)).sort((a, b) => a.area - b.area)[0];
+        if (hit) {
+          if (picker.checked.has(hit.key)) picker.checked.delete(hit.key);
+          else picker.checked.add(hit.key);
+          pickerRefresh();
+        }
+      } else {
+        pickerLoad(ctx, x, y);
+      }
+      return;
+    }
+    if (picker.armed && (event.type === 'mouseup' || event.type === 'click')) {
+      swallow(event);
+      event.stopImmediatePropagation();
+      if (event.type === 'click') picker.armed = false;
+    }
+  }
+
+  function pickerOnKey(event) {
+    if (!picker.on) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      if (picker.items.length) pickerClearSet();
+      else pickerSetMode(false);
+    } else if (event.key === 'Enter' && picker.layout && picker.layout.ok && !(event.target instanceof Element && event.target.closest('button'))) {
+      event.preventDefault();
+      pickerApply();
+    }
+  }
+
   function start() {
     document.addEventListener('contextmenu', onContextMenu, true);
     document.addEventListener('pointermove', updateHover, true);
@@ -1868,6 +2325,11 @@
     document.addEventListener('mousedown', onPointerPhase, true);
     document.addEventListener('mouseup', onPointerPhase, true);
     document.addEventListener('click', onClick, true);
+    ['pointerdown', 'pointerup', 'mouseup', 'click'].forEach((type) => document.addEventListener(type, pickerOnPointer, true));
+    document.addEventListener('keydown', pickerOnKey, true);
+    pickerEnsureUi();
+    pickerPlace();
+    window.addEventListener('resize', pickerPlace);
     toast('Building picker ready. Hold Alt to preview, click to add. Alt+Ctrl: force a new building. Alt+right click: choose.');
   }
 
@@ -1898,6 +2360,9 @@
       addAsTwoBuildings,
       ringUnion,
       addAsGroup,
+      pickerLayout,
+      pickerApply,
+      picker,
       stackAbove,
     };
   }
