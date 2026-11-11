@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         iD building picker (Rio edificacoes)
 // @namespace    id-geojson-building-picker
-// @version      0.9.2
+// @version      0.9.3
 // @updateURL    https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @downloadURL  https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @description  Hold Alt over a building in iD or Rapid to preview its footprint from the Rio de Janeiro buildings service, then click to add it. A footprint inside an existing building becomes a building:part of it, tiers on top become parts, and new vertices connect to nodes and edges already there. Alt+Ctrl+click always creates a new building. Alt+right click opens the editor's own context menu to add one footprint at a time.
@@ -741,6 +741,7 @@
     });
 
     const reused = new Set();
+    const moves = new Map();
     const nodeIds = [];
     open.forEach((loc) => {
       const match = oldNodes.find(
@@ -750,6 +751,7 @@
       if (match) {
         reused.add(match.id);
         id = match.id;
+        if (!match.hasInterestingTags() && distanceMeters(match.loc, loc) > 0.01) moves.set(match.id, loc);
       } else {
         id = snapper.resolve(loc);
       }
@@ -762,6 +764,10 @@
 
     return function (g) {
       if (!shared) snapper.nodeActions().forEach((action) => (g = action(g)));
+      moves.forEach((loc, id) => {
+        const node = g.hasEntity(id);
+        if (node) g = g.replace(node.move(loc));
+      });
       let way = g.entity(existing.id);
       const tags = { ...way.tags };
       if (height && !tags.height && !skipHeight) tags.height = height;
@@ -949,8 +955,9 @@
     const snapper = createSnapper(ctx, rings, { include: [outlineId] });
     const wayActions = [];
     const described = [];
+    let ground = null;
     if (groundTags) {
-      const ground = new iD.osmWay({ nodes: outline.nodes.slice(), tags: groundTags });
+      ground = new iD.osmWay({ nodes: outline.nodes.slice(), tags: groundTags });
       wayActions.push(iD.actionAddEntity(ground));
       described.push('ground');
     }
@@ -962,6 +969,14 @@
     });
     if (!wayActions.length) return null;
     const actions = [...snapper.nodeActions(), ...wayActions, ...snapper.insertActions()];
+    if (ground) {
+      // Nodes inserted into the outline by edge snapping must be on the ground part too.
+      actions.push((g) => {
+        const current = g.hasEntity(outlineId);
+        const part = g.hasEntity(ground.id);
+        return current && part ? g.replace(part.update({ nodes: current.nodes.slice() })) : g;
+      });
+    }
     if (CONFIG.outlineHeight === 'max' && top > 0) actions.push(raiseOutlineHeight(outlineId, top));
     return { actions, described };
   }
