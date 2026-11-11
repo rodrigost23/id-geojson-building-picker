@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         iD building picker (Rio edificacoes)
 // @namespace    id-geojson-building-picker
-// @version      0.7.1
+// @version      0.7.2
 // @updateURL    https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @downloadURL  https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @description  Hold Alt over a building in iD or Rapid to preview its footprint from the Rio de Janeiro buildings service, then click to add or update it. Overlapping tiers become building:part in the same undo step. Alt+Shift+click only touches the outline. Alt+Ctrl+click always creates a new building.
@@ -57,8 +57,9 @@
      * many such footprints that do not sit inside one another.
      */
     baseDetection: [10, 2, 2],
-    // Footprints detected as a base or lot (a yard holding taller buildings) are not
-    // mapped as buildings and are never added as parts of the buildings standing on them.
+    // A footprint detected as a base or lot (a yard holding taller buildings) is added
+    // alone when it is the one under the cursor, and never as a part of the buildings
+    // standing on it. What you point at is what gets added.
     skipBases: true,
     // How the building outline height is handled when building parts exist.
     // max: the outline height is raised to the tallest part, as the OSM wiki requires.
@@ -462,6 +463,7 @@
   }
 
   function overlappingParts(primary, candidates) {
+    if (CONFIG.skipBases && isBase(primary, candidates)) return [];
     return candidates.filter(
       (c) =>
         c.key !== primary.key &&
@@ -841,10 +843,6 @@
         return;
       }
       const primary = choosePrimary(nearby, candidates);
-      if (CONFIG.skipBases && isBase(primary, candidates)) {
-        toast('This footprint is a yard or lot holding taller buildings. Click one of the buildings on it.');
-        return;
-      }
       const withParts = !event[CONFIG.outlineOnlyKey];
       const hasParts = withParts && pendingParts(ctx, primary, candidates).length > 0;
       ctx.batch(() => {
@@ -947,7 +945,7 @@
     while (hover.svg.firstChild) hover.svg.removeChild(hover.svg.firstChild);
     const shapes = [
       ...target.parts.map((part, i) => ({ part, color: PREVIEW_COLORS[i % PREVIEW_COLORS.length], width: 2, fill: 0.18 })),
-      { part: target.primary, color: target.skip ? '#8e8e93' : '#0a84ff', width: 3, fill: 0.28 },
+      { part: target.primary, color: '#0a84ff', width: 3, fill: 0.28 },
     ];
     shapes.forEach(({ part, color, width, fill }) => {
       const polygon = document.createElementNS(SVG_NS, 'polygon');
@@ -994,12 +992,9 @@
         return;
       }
       const primary = choosePrimary(nearby, candidates);
-      const skip = CONFIG.skipBases && isBase(primary, candidates);
-      const parts = skip ? [] : overlappingParts(primary, candidates);
-      const target = { loc, primary, candidates, parts, skip };
-      target.text = skip
-        ? `${describe(primary)}\nYard or lot: click a building on it`
-        : `${describe(primary)}\n${previewAction(ctx, target)}`;
+      const parts = overlappingParts(primary, candidates);
+      const target = { loc, primary, candidates, parts };
+      target.text = `${describe(primary)}\n${previewAction(ctx, target)}`;
       hover.target = target;
       if (!hover.frame) hover.frame = requestAnimationFrame(drawPreview);
     } catch (err) {
