@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         iD building picker (Rio edificacoes)
 // @namespace    id-geojson-building-picker
-// @version      0.9.1
+// @version      0.9.2
 // @updateURL    https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @downloadURL  https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @description  Hold Alt over a building in iD or Rapid to preview its footprint from the Rio de Janeiro buildings service, then click to add it. A footprint inside an existing building becomes a building:part of it, tiers on top become parts, and new vertices connect to nodes and edges already there. Alt+Ctrl+click always creates a new building. Alt+right click opens the editor's own context menu to add one footprint at a time.
@@ -154,7 +154,7 @@
       project: (loc) => raw.projection(loc),
       mapNode: () => raw.container().select('.main-map').node(),
       /** Opens the editor's own context menu at a point of the map, in map pixels. */
-      showMenu: (point, loc, operations) => raw.ui().showEditMenu(point, 'rightclick', operations),
+      showMenu: (point, loc, operations) => raw.ui().showEditMenu(point, 'touch', operations),
       closeMenu: () => raw.ui().closeEditMenu(),
     };
   }
@@ -209,7 +209,7 @@
       showMenu: (point, loc, operations) => {
         const ui = raw.systems.ui;
         ui.EditMenu.close();
-        ui.EditMenu.anchorLoc(loc).triggerType('rightclick').operations(operations);
+        ui.EditMenu.anchorLoc(loc).triggerType('touch').operations(operations);
         ui.Overmap.$parent.call(ui.EditMenu);
       },
       closeMenu: () => {
@@ -910,7 +910,7 @@
     if (ratio < 0.8 && insideRing(primary, found.ring)) {
       return { kind: 'container', outline: found.way, ring: found.ring };
     }
-    return { kind: 'conflict' };
+    return { kind: 'conflict', outline: found.way };
   }
 
   function hasPartsInside(ctx, outline, ring) {
@@ -1007,8 +1007,10 @@
   }
 
   /** Adds or updates the outline from the footprint, then the tiers on it as parts. */
-  function addFootprint(ctx, loc, primary, candidates, forceNew, tiersOverride = null) {
+  function addFootprint(ctx, loc, primary, candidates, forceNew, tiersOverride = null, replace = false) {
     let plan = classify(ctx, loc, primary, forceNew);
+    // Picked on purpose to replace: the existing outline takes the shape of the footprint.
+    if (replace && plan.outline && plan.kind !== 'update') plan = { kind: 'update', outline: plan.outline };
     // A set picked on purpose from the menu is added even when its size differs.
     if (plan.kind === 'conflict' && tiersOverride) plan = { kind: 'create' };
     if (plan.kind === 'conflict') {
@@ -1288,6 +1290,7 @@
 
   const MENU_PREFIX = 'building-picker-';
   const MENU_MAX_ITEMS = 12;
+  const MENU_MAX_ENTRIES = 2 * MENU_MAX_ITEMS + 1;
   let menuState = null;
 
   function ensureMenuIcons() {
@@ -1297,7 +1300,7 @@
     svg.setAttribute('width', '0');
     svg.setAttribute('height', '0');
     svg.style.cssText = 'position:absolute;width:0;height:0;overflow:hidden;';
-    for (let i = 0; i <= MENU_MAX_ITEMS; i++) {
+    for (let i = 0; i <= MENU_MAX_ENTRIES; i++) {
       ['iD-operation-', 'rapid-operation-'].forEach((prefix) => {
         const symbol = document.createElementNS(SVG_NS, 'symbol');
         symbol.id = `${prefix}${MENU_PREFIX}${i}`;
@@ -1312,10 +1315,24 @@
     document.body.appendChild(svg);
   }
 
+  /**
+   * Menu entry title. iD renders it by calling it on a selection, Rapid reads it as a
+   * string, so it is a function that also behaves as its own text.
+   */
+  function menuTitle(label) {
+    const title = (selection) => {
+      if (selection && typeof selection.text === 'function') selection.text(label);
+      return label;
+    };
+    title.toString = () => label;
+    Object.defineProperty(title, 'length', { value: label.length });
+    return title;
+  }
+
   function menuOperation(index, title, tooltip, run) {
     const operation = () => run();
     operation.id = `${MENU_PREFIX}${index}`;
-    operation.title = title;
+    operation.title = menuTitle(title);
     operation.keys = [];
     operation.tooltip = () => tooltip;
     operation.annotation = () => title;
@@ -1413,24 +1430,42 @@
             finish(() => addFootprint(ctx, loc, primary, candidates, false)),
           ),
         },
-        ...ordered.map((candidate, i) => {
+        ...ordered.flatMap((candidate) => {
           const height = heightValue(candidate.props);
           const above = stackAbove(candidate, candidates);
-          const title = `${height ? `${height} m` : 'n/a'} · ${candidate.code}${above.length ? ` + ${above.length}` : ''}`;
+          const base = `${height ? `${height} m` : 'n/a'} · ${candidate.code}${above.length ? ` + ${above.length}` : ''}`;
           const list = above.length ? ` With ${above.map(describe).join('; ')} on it.` : '';
-          return {
-            shapes: { primary: candidate, parts: above },
-            text: above.length ? `${describe(candidate)} + ${above.length}` : describe(candidate),
-            operation: menuOperation(
-              i + 1,
-              title,
-              `${describe(candidate)}, ${Math.round(candidate.area)} m².${list} ${planText(ctx, loc, candidate)}`,
-              finish(() => addFootprint(ctx, loc, candidate, candidates, false, above)),
-            ),
-          };
+          const facts = `${describe(candidate)}, ${Math.round(candidate.area)} m².${list}`;
+          const plan = classify(ctx, loc, candidate, false);
+          const shapes = { primary: candidate, parts: above };
+          const text = above.length ? `${describe(candidate)} + ${above.length}` : describe(candidate);
+          const variants = [
+            {
+              title: plan.kind === 'container' ? `${base} (part)` : base,
+              tooltip: `${facts} ${planText(ctx, loc, candidate)}`,
+              run: () => addFootprint(ctx, loc, candidate, candidates, false, above),
+            },
+          ];
+          if (plan.kind === 'container' || plan.kind === 'conflict') {
+            variants.push({
+              title: `${base} (replace)`,
+              tooltip: `${facts} Replaces the outline of the building here with this footprint.`,
+              run: () => addFootprint(ctx, loc, candidate, candidates, false, above, true),
+            });
+          }
+          return variants.map((variant) => ({
+            shapes,
+            text,
+            variant,
+          }));
         }),
       ];
 
+      entries.forEach((entry, i) => {
+        if (entry.variant) {
+          entry.operation = menuOperation(i, entry.variant.title, entry.variant.tooltip, finish(entry.variant.run));
+        }
+      });
       ensureMenuIcons();
       menuState = {
         onOutside: (e) => {
