@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         iD building picker (Rio edificacoes)
 // @namespace    id-geojson-building-picker
-// @version      0.9.6
+// @version      0.9.7
 // @updateURL    https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @downloadURL  https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @description  Hold Alt over a building in iD or Rapid to preview its footprint from the Rio de Janeiro buildings service, then click to add it. A footprint inside an existing building becomes a building:part of it, tiers on top become parts, and new vertices connect to nodes and edges already there. Alt+Ctrl+click always creates a new building. Alt+right click opens the editor's own context menu to add one footprint at a time.
@@ -1100,6 +1100,122 @@
     toast(`${verb} with ${result.described.length} part(s).`);
   }
 
+  /**
+   * The footprint without the part that stands against its edge, as one ring. The part
+   * has to share a stretch of boundary with the footprint: a part in the middle would
+   * leave a hole, and one across it would leave two pieces, so those return null.
+   * @param {number[][]} baseRing
+   * @param {number[][]} partRing
+   * @returns {number[][] | null}
+   */
+  function ringDifference(baseRing, partRing) {
+    const tolerance = 0.1;
+    const origin = baseRing[0];
+    const xy = (p) => toLocal(origin, p);
+    const counterClockwise = (ring) => {
+      const local = ring.map(xy);
+      let sum = 0;
+      for (let i = 0, j = local.length - 1; i < local.length; j = i++) {
+        sum += local[j][0] * local[i][1] - local[i][0] * local[j][1];
+      }
+      return sum < 0 ? ring.slice().reverse() : ring;
+    };
+    const base = counterClockwise(openRing(baseRing));
+    const part = counterClockwise(openRing(partRing));
+    if (base.length < 3 || part.length < 3) return null;
+
+    // Vertices of one ring that lie on an edge of the other become vertices of that edge.
+    const withInserts = (ring, others) => {
+      const out = [];
+      ring.forEach((p, i) => {
+        out.push(p);
+        const q = ring[(i + 1) % ring.length];
+        out.push(
+          ...others
+            .filter(
+              (o) =>
+                distanceMeters(o, p) > tolerance &&
+                distanceMeters(o, q) > tolerance &&
+                segmentDistance(xy(o), xy(p), xy(q)) < tolerance,
+            )
+            .sort((a, b) => distanceMeters(a, p) - distanceMeters(b, p)),
+        );
+      });
+      return out;
+    };
+    const baseFull = withInserts(base, part);
+    const partFull = withInserts(part, base);
+
+    const table = [];
+    const idOf = (p) => {
+      let index = table.findIndex((known) => distanceMeters(known, p) < tolerance);
+      if (index < 0) index = table.push(p) - 1;
+      return index;
+    };
+    const baseIds = baseFull.map(idOf);
+    const partIds = partFull.map(idOf);
+    const edgesOf = (ids) => ids.map((v, i) => [v, ids[(i + 1) % ids.length]]).filter(([u, v]) => u !== v);
+    const keyOf = ([u, v]) => (u < v ? `${u}-${v}` : `${v}-${u}`);
+    const baseEdges = edgesOf(baseIds);
+    const partEdges = edgesOf(partIds);
+    const baseKeys = new Set(baseEdges.map(keyOf));
+    const partKeys = new Set(partEdges.map(keyOf));
+    if (!baseEdges.some((edge) => partKeys.has(keyOf(edge)))) return null;
+
+    const innerPart = partEdges.filter((edge) => !baseKeys.has(keyOf(edge)));
+    const inside = innerPart.every(([u, v]) =>
+      ringContains(base, [(table[u][0] + table[v][0]) / 2, (table[u][1] + table[v][1]) / 2]),
+    );
+    if (!inside) return null;
+
+    const next = new Map();
+    const kept = [...baseEdges.filter((edge) => !partKeys.has(keyOf(edge))), ...innerPart.map(([u, v]) => [v, u])];
+    for (const [u, v] of kept) {
+      if (next.has(u)) return null;
+      next.set(u, v);
+    }
+    const ids = [kept[0][0]];
+    for (let id = next.get(ids[0]); id !== undefined && id !== ids[0]; id = next.get(id)) {
+      if (ids.length > kept.length) return null;
+      ids.push(id);
+    }
+    if (ids.length !== kept.length) return null;
+    const ring = ids.map((id) => table[id]);
+    const expected = ringArea(baseRing) - ringArea(partRing);
+    return ring.length >= 3 && Math.abs(ringArea(ring) - expected) <= 0.1 * ringArea(baseRing) ? ring : null;
+  }
+
+  /** The footprint and the part on its edge become two buildings that share a wall. */
+  function addAsTwoBuildings(ctx, primary, part) {
+    const rest = ringDifference(primary.ring, part.ring);
+    if (!rest) {
+      toast('The part is not against the edge of the footprint, so it cannot be split in two buildings.');
+      return;
+    }
+    const tagsOf = (item) => {
+      const tags = { ...CONFIG.baseTags };
+      const height = heightValue(item.props);
+      if (height) tags.height = height;
+      return tags;
+    };
+    const snapper = createSnapper(ctx, [rest, part.ring]);
+    const lower = newBuildingActions(ctx, { ring: rest }, tagsOf(primary), snapper);
+    const upper = newBuildingActions(ctx, { ring: part.ring }, tagsOf(part), snapper);
+    if (!lower || !upper) {
+      toast('Footprint has too few points.');
+      return;
+    }
+    ctx.perform(
+      ...snapper.nodeActions(),
+      ...lower.actions,
+      ...upper.actions,
+      ...snapper.insertActions(),
+      'Add two buildings from Rio buildings service',
+    );
+    ctx.select([lower.wayId, upper.wayId]);
+    toast(`Added two buildings: ${describe(primary)} and ${describe(part)}.`);
+  }
+
   async function onClick(event) {
     const ctx = getContext();
     if (!ctx || !shouldHandle(ctx, event)) return;
@@ -1351,6 +1467,7 @@
     plain: ['maki-building-alt1', 'maki-building'],
     part: ['fas-puzzle-piece', 'fas-cube', 'maki-building-alt1'],
     single: ['maki-square-stroked', 'maki-building'],
+    two: ['iD-operation-split', 'rapid-operation-split', 'maki-building'],
     replace: ['iD-operation-reverse', 'rapid-operation-reverse', 'maki-building'],
   };
 
@@ -1528,6 +1645,16 @@
             plan.kind !== 'conflict' &&
             above.length === overlappingParts(primary, candidates).length;
           if (sameAsDefault) variants.pop();
+          const rest = above.length === 1 && plan.kind === 'create' ? ringDifference(candidate.ring, above[0].ring) : null;
+          if (rest) {
+            variants.push({
+              title: `${heightValue(candidate.props) || 'n/a'} + ${heightValue(above[0].props) || 'n/a'} m · ${candidate.code} (2 buildings)`,
+              tooltip: `${facts} Two buildings side by side, one for the footprint and one for the part on its edge, without parts.`,
+              icon: 'two',
+              shapes: { primary: { ring: rest }, parts: above },
+              run: () => addAsTwoBuildings(ctx, candidate, above[0]),
+            });
+          }
           if (above.length) {
             const tallest = Math.max(heightOf(candidate), ...above.map(heightOf));
             variants.push({
@@ -1624,6 +1751,8 @@
       findExistingBuilding,
       representativePoints,
       pendingParts,
+      ringDifference,
+      addAsTwoBuildings,
       stackAbove,
     };
   }
