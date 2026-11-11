@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         iD building picker (Rio edificacoes)
 // @namespace    id-geojson-building-picker
-// @version      0.9.7
+// @version      0.9.8
 // @updateURL    https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @downloadURL  https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @description  Hold Alt over a building in iD or Rapid to preview its footprint from the Rio de Janeiro buildings service, then click to add it. A footprint inside an existing building becomes a building:part of it, tiers on top become parts, and new vertices connect to nodes and edges already there. Alt+Ctrl+click always creates a new building. Alt+right click opens the editor's own context menu to add one footprint at a time.
@@ -1101,16 +1101,14 @@
   }
 
   /**
-   * The footprint without the part that stands against its edge, as one ring. The part
-   * has to share a stretch of boundary with the footprint: a part in the middle would
-   * leave a hole, and one across it would leave two pieces, so those return null.
-   * @param {number[][]} baseRing
-   * @param {number[][]} partRing
-   * @returns {number[][] | null}
+   * Two rings on the same set of vertices: vertices of one that lie on an edge of the
+   * other become vertices of that edge, and vertices within tolerance become one.
+   * @param {number[][]} firstRing
+   * @param {number[][]} secondRing
    */
-  function ringDifference(baseRing, partRing) {
+  function alignRings(firstRing, secondRing) {
     const tolerance = 0.1;
-    const origin = baseRing[0];
+    const origin = firstRing[0];
     const xy = (p) => toLocal(origin, p);
     const counterClockwise = (ring) => {
       const local = ring.map(xy);
@@ -1120,11 +1118,9 @@
       }
       return sum < 0 ? ring.slice().reverse() : ring;
     };
-    const base = counterClockwise(openRing(baseRing));
-    const part = counterClockwise(openRing(partRing));
-    if (base.length < 3 || part.length < 3) return null;
-
-    // Vertices of one ring that lie on an edge of the other become vertices of that edge.
+    const first = counterClockwise(openRing(firstRing));
+    const second = counterClockwise(openRing(secondRing));
+    if (first.length < 3 || second.length < 3) return null;
     const withInserts = (ring, others) => {
       const out = [];
       ring.forEach((p, i) => {
@@ -1143,46 +1139,89 @@
       });
       return out;
     };
-    const baseFull = withInserts(base, part);
-    const partFull = withInserts(part, base);
-
     const table = [];
     const idOf = (p) => {
       let index = table.findIndex((known) => distanceMeters(known, p) < tolerance);
       if (index < 0) index = table.push(p) - 1;
       return index;
     };
-    const baseIds = baseFull.map(idOf);
-    const partIds = partFull.map(idOf);
+    const firstIds = withInserts(first, second).map(idOf);
+    const secondIds = withInserts(second, first).map(idOf);
     const edgesOf = (ids) => ids.map((v, i) => [v, ids[(i + 1) % ids.length]]).filter(([u, v]) => u !== v);
     const keyOf = ([u, v]) => (u < v ? `${u}-${v}` : `${v}-${u}`);
-    const baseEdges = edgesOf(baseIds);
-    const partEdges = edgesOf(partIds);
-    const baseKeys = new Set(baseEdges.map(keyOf));
-    const partKeys = new Set(partEdges.map(keyOf));
-    if (!baseEdges.some((edge) => partKeys.has(keyOf(edge)))) return null;
+    const firstEdges = edgesOf(firstIds);
+    const secondEdges = edgesOf(secondIds);
+    return {
+      table,
+      keyOf,
+      first: { open: first, edges: firstEdges, keys: new Set(firstEdges.map(keyOf)) },
+      second: { open: second, edges: secondEdges, keys: new Set(secondEdges.map(keyOf)) },
+    };
+  }
 
-    const innerPart = partEdges.filter((edge) => !baseKeys.has(keyOf(edge)));
-    const inside = innerPart.every(([u, v]) =>
-      ringContains(base, [(table[u][0] + table[v][0]) / 2, (table[u][1] + table[v][1]) / 2]),
-    );
-    if (!inside) return null;
-
+  /** The directed edges as one closed ring of vertices, or null when they make several rings. */
+  function chainEdges(edges, table) {
+    if (!edges.length) return null;
     const next = new Map();
-    const kept = [...baseEdges.filter((edge) => !partKeys.has(keyOf(edge))), ...innerPart.map(([u, v]) => [v, u])];
-    for (const [u, v] of kept) {
+    for (const [u, v] of edges) {
       if (next.has(u)) return null;
       next.set(u, v);
     }
-    const ids = [kept[0][0]];
+    const ids = [edges[0][0]];
     for (let id = next.get(ids[0]); id !== undefined && id !== ids[0]; id = next.get(id)) {
-      if (ids.length > kept.length) return null;
+      if (ids.length > edges.length) return null;
       ids.push(id);
     }
-    if (ids.length !== kept.length) return null;
-    const ring = ids.map((id) => table[id]);
+    return ids.length === edges.length && ids.length >= 3 ? ids.map((id) => table[id]) : null;
+  }
+
+  /**
+   * The footprint without the part that stands against its edge, as one ring. The part
+   * has to share a stretch of boundary with the footprint: a part in the middle would
+   * leave a hole, and one across it would leave two pieces, so those return null.
+   * @param {number[][]} baseRing
+   * @param {number[][]} partRing
+   * @returns {number[][] | null}
+   */
+  function ringDifference(baseRing, partRing) {
+    const aligned = alignRings(baseRing, partRing);
+    if (!aligned) return null;
+    const { table, keyOf, first: base, second: part } = aligned;
+    if (!base.edges.some((edge) => part.keys.has(keyOf(edge)))) return null;
+    const innerPart = part.edges.filter((edge) => !base.keys.has(keyOf(edge)));
+    const inside = innerPart.every(([u, v]) =>
+      ringContains(base.open, [(table[u][0] + table[v][0]) / 2, (table[u][1] + table[v][1]) / 2]),
+    );
+    if (!inside) return null;
+    const ring = chainEdges(
+      [...base.edges.filter((edge) => !part.keys.has(keyOf(edge))), ...innerPart.map(([u, v]) => [v, u])],
+      table,
+    );
     const expected = ringArea(baseRing) - ringArea(partRing);
-    return ring.length >= 3 && Math.abs(ringArea(ring) - expected) <= 0.1 * ringArea(baseRing) ? ring : null;
+    return ring && Math.abs(ringArea(ring) - expected) <= 0.1 * ringArea(baseRing) ? ring : null;
+  }
+
+  /**
+   * The outline around two footprints that share a wall. Footprints that overlap or only
+   * touch at a point return null.
+   * @param {number[][]} firstRing
+   * @param {number[][]} secondRing
+   * @returns {number[][] | null}
+   */
+  function ringUnion(firstRing, secondRing) {
+    const aligned = alignRings(firstRing, secondRing);
+    if (!aligned) return null;
+    const { table, keyOf, first, second } = aligned;
+    if (!first.edges.some((edge) => second.keys.has(keyOf(edge)))) return null;
+    const ring = chainEdges(
+      [
+        ...first.edges.filter((edge) => !second.keys.has(keyOf(edge))),
+        ...second.edges.filter((edge) => !first.keys.has(keyOf(edge))),
+      ],
+      table,
+    );
+    const expected = ringArea(firstRing) + ringArea(secondRing);
+    return ring && Math.abs(ringArea(ring) - expected) <= 0.05 * expected ? ring : null;
   }
 
   /** The footprint and the part on its edge become two buildings that share a wall. */
@@ -1214,6 +1253,43 @@
     );
     ctx.select([lower.wayId, upper.wayId]);
     toast(`Added two buildings: ${describe(primary)} and ${describe(part)}.`);
+  }
+
+  /**
+   * One building around the footprints, with a part for each of them and for what stands
+   * on them: the way a single church or school with several bodies is mapped.
+   */
+  function addAsGroup(ctx, bases, candidates) {
+    let outline = bases[0].ring;
+    for (const base of bases.slice(1)) {
+      outline = outline && ringUnion(outline, base.ring);
+    }
+    if (!outline) {
+      toast('These footprints do not share a wall, so they cannot get one outline.');
+      return;
+    }
+    const parts = [];
+    [...bases, ...bases.flatMap((base) => stackAbove(base, candidates))].forEach((item) => {
+      if (!parts.some((known) => known.key === item.key)) parts.push(item);
+    });
+    const top = Math.max(...parts.map(heightOf));
+    const tags = { ...CONFIG.baseTags };
+    if (top >= CONFIG.minHeight) tags.height = String(Math.round(top * 10) / 10);
+    const built = newBuildingActions(ctx, { ring: outline }, tags);
+    if (!built) {
+      toast('Footprint has too few points.');
+      return;
+    }
+    ctx.perform(...built.actions, 'Add building from Rio buildings service');
+    const result = addPartsTo(ctx, built.wayId, parts, (item) => partTags(item, parts), null, top);
+    if (!result) {
+      toast('Building added.');
+      ctx.select([built.wayId]);
+      return;
+    }
+    ctx.perform(...result.actions, 'Add building parts from Rio buildings service');
+    ctx.select([built.wayId]);
+    toast(`Building added with ${result.described.length} part(s): ${result.described.join('; ')}`);
   }
 
   async function onClick(event) {
@@ -1467,6 +1543,7 @@
     plain: ['maki-building-alt1', 'maki-building'],
     part: ['fas-puzzle-piece', 'fas-cube', 'maki-building-alt1'],
     single: ['maki-square-stroked', 'maki-building'],
+    joined: ['temaki-row_houses', 'maki-building'],
     two: ['iD-operation-split', 'rapid-operation-split', 'maki-building'],
     replace: ['iD-operation-reverse', 'rapid-operation-reverse', 'maki-building'],
   };
@@ -1575,6 +1652,33 @@
     return 'Creates a new building.';
   }
 
+  /** Pairs of neighbouring footprints that can be one building with a part for each. */
+  function joinedEntries(ctx, loc, nearby, candidates) {
+    const lowest = nearby.filter(
+      (item) => !nearby.some((other) => stackAbove(other, candidates).some((above) => above.key === item.key)),
+    );
+    const entries = [];
+    for (let i = 0; i < lowest.length; i++) {
+      for (let j = i + 1; j < lowest.length && entries.length < 4; j++) {
+        const [first, second] = [lowest[i], lowest[j]];
+        const ring = ringUnion(first.ring, second.ring);
+        if (!ring || classify(ctx, loc, first, false).kind !== 'create' || classify(ctx, loc, second, false).kind !== 'create') continue;
+        const heights = [first, second].map((item) => heightValue(item.props) || 'n/a');
+        entries.push({
+          shapes: { primary: { ring }, parts: [first, second] },
+          text: '',
+          variant: {
+            title: `${heights.join(' + ')} m · ${first.code} + ${second.code} (joined)`,
+            tooltip: `${describe(first)} and ${describe(second)}. One building around both, with a part for each footprint and for what stands on it.`,
+            icon: 'joined',
+            run: () => addAsGroup(ctx, [first, second], candidates),
+          },
+        });
+      }
+    }
+    return entries;
+  }
+
   async function onContextMenu(event) {
     const ctx = getContext();
     if (!ctx || !isChoiceGesture(ctx, event)) return;
@@ -1680,6 +1784,7 @@
             variant,
           }));
         }),
+        ...joinedEntries(ctx, loc, nearby, candidates),
       ];
 
       entries.forEach((entry, i) => {
@@ -1753,6 +1858,8 @@
       pendingParts,
       ringDifference,
       addAsTwoBuildings,
+      ringUnion,
+      addAsGroup,
       stackAbove,
     };
   }
