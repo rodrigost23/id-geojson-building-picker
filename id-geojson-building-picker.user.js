@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         iD building picker (Rio edificacoes)
 // @namespace    id-geojson-building-picker
-// @version      0.9.9
+// @version      0.9.10
 // @updateURL    https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @downloadURL  https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @description  Hold Alt over a building in iD or Rapid to preview its footprint from the Rio de Janeiro buildings service, then click to add it. A footprint inside an existing building becomes a building:part of it, tiers on top become parts, and new vertices connect to nodes and edges already there. Alt+Ctrl+click always creates a new building. Alt+right click opens the editor's own context menu to add one footprint at a time.
@@ -726,12 +726,12 @@
    * @param {any} [shared]
    * @returns {Function | null}
    */
-  function replaceGeometryAction(ctx, existing, candidate, skipHeight, shared) {
+  function replaceGeometryAction(ctx, existing, candidate, skipHeight, shared, ignore = []) {
     const open = openRing(candidate.ring);
     if (open.length < 3) return null;
 
     const graph = ctx.graph();
-    const snapper = shared || createSnapper(ctx, [candidate.ring], { exclude: [existing.id] });
+    const snapper = shared || createSnapper(ctx, [candidate.ring], { exclude: [existing.id, ...ignore] });
     const oldNodes = [];
     const seen = new Set();
     graph.childNodes(existing).forEach((node) => {
@@ -1071,18 +1071,19 @@
     let outlineId;
     let removed = 0;
     if (plan.kind === 'update') {
-      const action = replaceGeometryAction(ctx, plan.outline, primary, false);
+      // A building replaced on purpose also loses the parts it had. The outline must not
+      // reuse their nodes, and they are deleted after it, so no node it uses is removed.
+      const iD = (ctx && ctx.lib) || window.iD;
+      const old = replace || single ? partsInside(ctx, plan.outline) : [];
+      const action = replaceGeometryAction(ctx, plan.outline, primary, false, null, old.map((part) => part.id));
       if (!action) {
         toast('Footprint has too few points.');
         return;
       }
-      // A building replaced on purpose also loses the parts it had.
-      const iD = (ctx && ctx.lib) || window.iD;
-      const old = replace || single ? partsInside(ctx, plan.outline) : [];
       removed = old.length;
       ctx.perform(
-        ...old.map((part) => iD.actionDeleteWay(part.id)),
         action,
+        ...old.map((part) => iD.actionDeleteWay(part.id)),
         'Update building outline from Rio buildings service',
       );
       outlineId = plan.outline.id;
