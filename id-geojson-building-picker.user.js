@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         iD building picker (Rio edificacoes)
 // @namespace    id-geojson-building-picker
-// @version      0.10.0
+// @version      0.10.1
 // @updateURL    https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @downloadURL  https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @description  Hold Alt over a building in iD or Rapid to preview its footprint from the Rio de Janeiro buildings service, then click to add it. A footprint inside an existing building becomes a building:part of it, tiers on top become parts, and new vertices connect to nodes and edges already there. Alt+Ctrl+click always creates a new building. Alt+right click opens the editor's own context menu to add one footprint at a time.
@@ -2082,8 +2082,9 @@
   function pickerPlace() {
     const ctx = getContext();
     if (!ctx || !picker.button) return;
-    // The map canvas can be larger than the visible area (Rapid overscans it), so clamp to the viewport.
-    const rect = mapNodeOf(ctx).getBoundingClientRect();
+    // The map canvas can be larger than the visible area (Rapid overscans it), so use the wrapper when there is one.
+    const wrapper = document.querySelector('.main-map');
+    const rect = (wrapper || mapNodeOf(ctx)).getBoundingClientRect();
     const left = Math.max(rect.left, 0) + 10;
     const top = Math.max(rect.top, 0) + 10;
     picker.button.style.left = `${left}px`;
@@ -2330,6 +2331,8 @@
     pickerEnsureUi();
     pickerPlace();
     window.addEventListener('resize', pickerPlace);
+    const wrapper = document.querySelector('.main-map');
+    if (wrapper && typeof ResizeObserver === 'function') new ResizeObserver(() => pickerPlace()).observe(wrapper);
     toast('Building picker ready. Hold Alt to preview, click to add. Alt+Ctrl: force a new building. Alt+right click: choose.');
   }
 
