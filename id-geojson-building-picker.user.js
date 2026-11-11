@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         iD building picker (Rio edificacoes)
 // @namespace    id-geojson-building-picker
-// @version      0.7.2
+// @version      0.8.0
 // @updateURL    https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @downloadURL  https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
-// @description  Hold Alt over a building in iD or Rapid to preview its footprint from the Rio de Janeiro buildings service, then click to add or update it. Overlapping tiers become building:part in the same undo step. Alt+Shift+click only touches the outline. Alt+Ctrl+click always creates a new building.
+// @description  Hold Alt over a building in iD or Rapid to preview its footprint from the Rio de Janeiro buildings service, then click to add it. A footprint inside an existing building becomes a building:part of it, tiers on top become parts, and new vertices connect to nodes and edges already there. Alt+Ctrl+click always creates a new building.
 // @match        https://www.openstreetmap.org/id*
 // @match        https://ideditor.netlify.app/*
 // @match        https://ideditor-release.netlify.app/*
@@ -19,8 +19,6 @@
   const CONFIG = {
     /** Modifier that must be held while clicking: altKey, ctrlKey, shiftKey or metaKey. */
     modifierKey: 'altKey',
-    /** Extra modifier that limits the click to the building outline, without parts. */
-    outlineOnlyKey: 'shiftKey',
     /** Extra modifier that always creates a new building instead of updating an existing one. */
     forceNewKey: 'ctrlKey',
     /** Feature service layer queried on click. */
@@ -71,6 +69,10 @@
     maxRadiusMeters: 15,
     /** Existing nodes closer than this to a new vertex are kept instead of replaced. */
     reuseNodeMeters: 0.5,
+    /** A new vertex closer than this to an existing building node becomes that same node. */
+    snapMeters: 0.3,
+    /** A new vertex closer than this to an existing building edge is inserted into that edge. */
+    snapEdgeMeters: 0.15,
     /** Minimum and maximum footprint area relative to the existing building that may replace it. */
     replaceAreaRatio: [0.2, 5],
     /** Coordinate decimals kept for created nodes. */
@@ -556,15 +558,136 @@
     return overlappingParts(primary, candidates).filter((part) => !isMappedPart(ctx, part));
   }
 
-  function newBuildingActions(ctx, candidate, tags) {
+  function segmentMeters(point, a, b) {
+    return segmentDistance([0, 0], toLocal(point, a), toLocal(point, b));
+  }
+
+  /**
+   * Resolves new vertices against nodes and edges of buildings already in the edit,
+   * so coincident vertices become one node and touching buildings stay connected.
+   * @param {any} ctx
+   * @param {number[][][]} rings
+   * @param {{ exclude?: string[], include?: string[] }} [options]
+   */
+  function createSnapper(ctx, rings, options) {
     const iD = (ctx && ctx.lib) || window.iD;
-    const open = openRing(candidate.ring);
-    if (open.length < 3) return null;
-    const nodes = open.map((loc) => new iD.osmNode({ loc }));
-    const nodeIds = nodes.map((node) => node.id);
-    const way = new iD.osmWay({ nodes: nodeIds.concat(nodeIds[0]), tags });
+    const opts = options || {};
+    const skip = new Set(opts.exclude || []);
+    const graph = ctx.graph();
+    const points = rings.flat();
+    const pad = 0.00003;
+    const lons = points.map((point) => point[0]);
+    const lats = points.map((point) => point[1]);
+    const extent = new iD.geoExtent(
+      [Math.min(...lons) - pad, Math.min(...lats) - pad],
+      [Math.max(...lons) + pad, Math.max(...lats) + pad],
+    );
+    const found = new Map();
+    ctx.history().intersects(extent).forEach((entity) => {
+      if (entity.type === 'way') found.set(entity.id, entity);
+    });
+    (opts.include || []).forEach((id) => {
+      const way = graph.hasEntity(id);
+      if (way) found.set(id, way);
+    });
+
+    const nodes = new Map();
+    const segments = [];
+    found.forEach((way) => {
+      if (skip.has(way.id) || !way.tags || !(way.tags.building || way.tags['building:part'])) return;
+      const ids = way.nodes || [];
+      ids.forEach((id) => {
+        const node = graph.hasEntity(id);
+        if (node) nodes.set(id, node.loc);
+      });
+      for (let i = 0; i < ids.length - 1; i++) {
+        const a = nodes.get(ids[i]);
+        const b = nodes.get(ids[i + 1]);
+        if (a && b) segments.push({ wayId: way.id, a, b });
+      }
+    });
+
+    const created = [];
+    const inserts = [];
+
+    function resolve(loc) {
+      for (const [id, at] of nodes) {
+        if (distanceMeters(at, loc) < CONFIG.snapMeters) return id;
+      }
+      for (const item of created) {
+        if (distanceMeters(item.loc, loc) < CONFIG.snapMeters) return item.node.id;
+      }
+      const node = new iD.osmNode({ loc });
+      created.push({ node, loc });
+      const wayIds = [
+        ...new Set(
+          segments.filter((s) => segmentMeters(loc, s.a, s.b) < CONFIG.snapEdgeMeters).map((s) => s.wayId),
+        ),
+      ];
+      if (wayIds.length) inserts.push({ loc, id: node.id, wayIds });
+      return node.id;
+    }
+
+    function insertAction(item) {
+      return function (g) {
+        item.wayIds.forEach((wayId) => {
+          const way = g.hasEntity(wayId);
+          if (!way || way.nodes.includes(item.id)) return;
+          let best = -1;
+          let bestDistance = Infinity;
+          for (let i = 0; i < way.nodes.length - 1; i++) {
+            const a = g.hasEntity(way.nodes[i]);
+            const b = g.hasEntity(way.nodes[i + 1]);
+            if (!a || !b) continue;
+            const distance = segmentMeters(item.loc, a.loc, b.loc);
+            if (distance < bestDistance) {
+              bestDistance = distance;
+              best = i;
+            }
+          }
+          if (best < 0 || bestDistance >= CONFIG.snapEdgeMeters * 2) return;
+          const list = way.nodes.slice();
+          list.splice(best + 1, 0, item.id);
+          g = g.replace(way.update({ nodes: list }));
+        });
+        return g;
+      };
+    }
+
     return {
-      actions: [...nodes.map((node) => iD.actionAddEntity(node)), iD.actionAddEntity(way)],
+      resolve,
+      nodeActions: () => created.map((item) => iD.actionAddEntity(item.node)),
+      insertActions: () => inserts.map(insertAction),
+    };
+  }
+
+  /** Node ids for a ring, without repeats, or null when fewer than three remain. */
+  function ringNodeIds(snapper, ring) {
+    const ids = [];
+    openRing(ring).forEach((loc) => {
+      const id = snapper.resolve(loc);
+      if (ids[ids.length - 1] !== id) ids.push(id);
+    });
+    if (ids.length > 1 && ids[0] === ids[ids.length - 1]) ids.pop();
+    return ids.length >= 3 ? ids : null;
+  }
+
+  /**
+   * @param {any} ctx
+   * @param {any} candidate
+   * @param {Record<string, string>} tags
+   * @param {any} [shared] A snapper shared by several ways. The caller then adds its node and insert actions.
+   */
+  function newBuildingActions(ctx, candidate, tags, shared) {
+    const iD = (ctx && ctx.lib) || window.iD;
+    const snapper = shared || createSnapper(ctx, [candidate.ring]);
+    const ids = ringNodeIds(snapper, candidate.ring);
+    if (!ids) return null;
+    const way = new iD.osmWay({ nodes: ids.concat(ids[0]), tags });
+    return {
+      actions: shared
+        ? [iD.actionAddEntity(way)]
+        : [...snapper.nodeActions(), iD.actionAddEntity(way), ...snapper.insertActions()],
       wayId: way.id,
     };
   }
@@ -575,14 +698,16 @@
    * @param {any} ctx
    * @param {any} existing
    * @param {any} candidate
+   * @param {boolean} [skipHeight]
+   * @param {any} [shared]
    * @returns {Function | null}
    */
-  function replaceGeometryAction(ctx, existing, candidate, skipHeight) {
-    const iD = (ctx && ctx.lib) || window.iD;
+  function replaceGeometryAction(ctx, existing, candidate, skipHeight, shared) {
     const open = openRing(candidate.ring);
     if (open.length < 3) return null;
 
     const graph = ctx.graph();
+    const snapper = shared || createSnapper(ctx, [candidate.ring], { exclude: [existing.id] });
     const oldNodes = [];
     const seen = new Set();
     graph.childNodes(existing).forEach((node) => {
@@ -593,32 +718,34 @@
     });
 
     const reused = new Set();
-    const created = [];
-    const nodeIds = open.map((loc) => {
+    const nodeIds = [];
+    open.forEach((loc) => {
       const match = oldNodes.find(
         (node) => !reused.has(node.id) && distanceMeters(node.loc, loc) < CONFIG.reuseNodeMeters,
       );
+      let id;
       if (match) {
         reused.add(match.id);
-        return match.id;
+        id = match.id;
+      } else {
+        id = snapper.resolve(loc);
       }
-      const fresh = new iD.osmNode({ loc });
-      created.push(fresh);
-      return fresh.id;
+      if (nodeIds[nodeIds.length - 1] !== id) nodeIds.push(id);
     });
+    if (nodeIds.length > 1 && nodeIds[0] === nodeIds[nodeIds.length - 1]) nodeIds.pop();
+    if (nodeIds.length < 3) return null;
 
     const height = heightValue(candidate.props);
 
     return function (g) {
-      created.forEach((node) => {
-        g = g.replace(node);
-      });
+      if (!shared) snapper.nodeActions().forEach((action) => (g = action(g)));
       let way = g.entity(existing.id);
       const tags = { ...way.tags };
       if (height && !tags.height && !skipHeight) tags.height = height;
       g = g.replace(way.update({ nodes: nodeIds.concat(nodeIds[0]), tags }));
+      if (!shared) snapper.insertActions().forEach((action) => (g = action(g)));
       oldNodes.forEach((node) => {
-        if (reused.has(node.id)) return;
+        if (nodeIds.includes(node.id)) return;
         const current = g.hasEntity(node.id);
         if (
           current &&
@@ -709,14 +836,6 @@
     );
   }
 
-  /** The existing building outline that matches the main footprint, if any. */
-  function outlineFor(ctx, primary) {
-    const found = findExistingBuilding(ctx, representativePoints(primary, primary.ring[0]));
-    if (!found) return null;
-    const ratio = primary.area / ringArea(found.ring);
-    return ratio >= 0.8 && ratio <= 1.25 ? found.way : null;
-  }
-
   function raiseOutlineHeight(wayId, top) {
     return function (g) {
       const way = g.hasEntity(wayId);
@@ -728,94 +847,185 @@
     };
   }
 
-  function addParts(ctx, primary, candidates) {
-    const iD = (ctx && ctx.lib) || window.iD;
-    const others = overlappingParts(primary, candidates);
-    const cluster = [primary, ...others];
-    const todo = others.length ? cluster.filter((c) => !isMappedPart(ctx, c)) : [];
-    if (!todo.length) {
-      toast('No more overlapping parts here.');
-      return;
-    }
-    const outline = outlineFor(ctx, primary);
-    const actions = [];
-    const wayIds = [];
-    todo.forEach((part) => {
-      const tags = partTags(part, cluster);
-      if (part.key === primary.key && outline) {
-        const way = new iD.osmWay({ nodes: outline.nodes.slice(), tags });
-        actions.push(iD.actionAddEntity(way));
-        wayIds.push(way.id);
-        return;
-      }
-      const built = newBuildingActions(ctx, part, tags);
-      if (!built) return;
-      actions.push(...built.actions);
-      wayIds.push(built.wayId);
-    });
-    if (!wayIds.length) {
-      toast('Parts have too few points.');
-      return;
-    }
-    const top = Math.max(...cluster.map(heightOf));
-    if (CONFIG.outlineHeight === 'max' && outline && top > 0) {
-      actions.push(raiseOutlineHeight(outline.id, top));
-    }
-    ctx.perform(...actions, 'Add building parts from Rio buildings service');
-    ctx.select(wayIds);
-    toast(
-      'Added ' + wayIds.length + ' part(s): ' +
-        todo.map((part) => describe(part) + (partTags(part, cluster).min_height ? ' from ' + partTags(part, cluster).min_height + ' m' : '')).join('; '),
-    );
+  /** Tags for a footprint that becomes the building outline, never a part. */
+  function outlineTags(props) {
+    const typed = CONFIG.typeTags[typeCode(props)];
+    const tags = { ...(typed && typed.building ? typed : CONFIG.baseTags) };
+    const height = heightValue(props);
+    if (height) tags.height = height;
+    return tags;
+  }
+
+  function insideRing(candidate, ring) {
+    const outer = { ring };
+    return shareInside(candidate, outer) >= 0.8 || interiorShare(candidate, outer) >= 0.5;
   }
 
   /**
-   * @returns {boolean} true when the outline was changed or created
+   * What a click on this footprint does with the buildings already in the edit.
+   * update: an existing outline has the same shape. container: the footprint lies
+   * inside a bigger building and becomes a part of it. create: a new building.
    */
-  function updateOrCreate(ctx, loc, primary, candidates, forceNew, partsAreAdded) {
-    const iD = (ctx && ctx.lib) || window.iD;
-    const existing = forceNew
-      ? null
-      : findExistingBuilding(ctx, representativePoints(primary, loc));
-    const parts = pendingParts(ctx, primary, candidates);
-    const skipHeight = CONFIG.outlineHeight !== 'max' && parts.length > 0;
-    const hint =
-      parts.length && !partsAreAdded
-        ? ` ${parts.length} overlapping part(s) not added: Alt+click adds them.`
-        : '';
+  function classify(ctx, loc, primary, forceNew) {
+    if (forceNew) return { kind: 'create' };
+    const found = findExistingBuilding(ctx, representativePoints(primary, loc));
+    if (!found) return { kind: 'create' };
+    const ratio = primary.area / ringArea(found.ring);
+    if (ratio >= 0.8 && ratio <= 1.25) return { kind: 'update', outline: found.way };
+    if (ratio < 0.8 && insideRing(primary, found.ring)) {
+      return { kind: 'container', outline: found.way, ring: found.ring };
+    }
+    return { kind: 'conflict' };
+  }
 
-    if (existing) {
-      const ratio = primary.area / ringArea(existing.ring);
-      const [minRatio, maxRatio] = CONFIG.replaceAreaRatio;
-      if (ratio < minRatio || ratio > maxRatio) {
-        toast(
-          'Existing building here differs a lot in size from the footprint. Nothing changed. ' +
-            'Use Alt+Ctrl+click to create a new one.',
+  function hasPartsInside(ctx, outline, ring) {
+    const iD = (ctx && ctx.lib) || window.iD;
+    const graph = ctx.graph();
+    const bounds = ringBounds(ring);
+    const extent = new iD.geoExtent([bounds[0], bounds[1]], [bounds[2], bounds[3]]);
+    return ctx.history().intersects(extent).some((entity) => {
+      if (entity.type !== 'way' || !entity.tags || !entity.tags['building:part']) return false;
+      try {
+        const partRing = graph.childNodes(entity).map((node) => node.loc);
+        // Only a part that covers most of the outline counts as its ground part;
+        // small towers already mapped inside it do not.
+        return (
+          partRing.length >= 4 &&
+          !entity.tags.min_height &&
+          insideRing({ ring: partRing }, ring) &&
+          ringArea(partRing) >= 0.5 * ringArea(ring)
         );
+      } catch (err) {
         return false;
       }
-      const action = replaceGeometryAction(ctx, existing.way, primary, skipHeight);
+    });
+  }
+
+  /**
+   * Adds footprints as building:part ways of an outline already in the edit, in one
+   * action. Vertices are snapped to nodes and edges that exist, so nothing is duplicated.
+   */
+  function addPartsTo(ctx, outlineId, items, tagsFor, groundTags, top) {
+    const iD = (ctx && ctx.lib) || window.iD;
+    const outline = ctx.graph().entity(outlineId);
+    const rings = items.length
+      ? items.map((item) => item.ring)
+      : [ctx.graph().childNodes(outline).map((node) => node.loc)];
+    const snapper = createSnapper(ctx, rings, { include: [outlineId] });
+    const wayActions = [];
+    const described = [];
+    if (groundTags) {
+      const ground = new iD.osmWay({ nodes: outline.nodes.slice(), tags: groundTags });
+      wayActions.push(iD.actionAddEntity(ground));
+      described.push('ground');
+    }
+    items.forEach((item) => {
+      const built = newBuildingActions(ctx, item, tagsFor(item), snapper);
+      if (!built) return;
+      wayActions.push(...built.actions);
+      described.push(describe(item));
+    });
+    if (!wayActions.length) return null;
+    const actions = [...snapper.nodeActions(), ...wayActions, ...snapper.insertActions()];
+    if (CONFIG.outlineHeight === 'max' && top > 0) actions.push(raiseOutlineHeight(outlineId, top));
+    return { actions, described };
+  }
+
+  /** The footprint becomes a part of the bigger building it lies inside. */
+  function addToContainer(ctx, plan, primary, tiers, candidates) {
+    const outline = ctx.graph().entity(plan.outline.id);
+    const ring = plan.ring;
+    const pool = candidates.filter((c) => insideRing(c, ring));
+    const outlineHeight = Number(outline.tags.height);
+    const tagsFor = (item) => {
+      const tags = partTags(item, pool);
+      if (
+        !tags.min_height &&
+        Number.isFinite(outlineHeight) &&
+        outlineHeight >= 0.5 &&
+        heightOf(item) > outlineHeight + 0.05
+      ) {
+        tags.min_height = String(Math.round(outlineHeight * 10) / 10);
+      }
+      return tags;
+    };
+    const items = [primary, ...tiers].filter((item) => !isMappedPart(ctx, item));
+    if (!items.length) {
+      toast('This footprint and the ones on it are already mapped as parts.');
+      return;
+    }
+    const ground =
+      !hasPartsInside(ctx, outline, ring) && Number.isFinite(outlineHeight)
+        ? { 'building:part': 'yes', height: String(outline.tags.height) }
+        : !hasPartsInside(ctx, outline, ring)
+          ? { 'building:part': 'yes' }
+          : null;
+    const top = Math.max(...items.map(heightOf));
+    const result = addPartsTo(ctx, outline.id, items, tagsFor, ground, top);
+    if (!result) {
+      toast('Footprint has too few points.');
+      return;
+    }
+    ctx.perform(...result.actions, 'Add building parts from Rio buildings service');
+    ctx.select([outline.id]);
+    toast(`Added ${items.length} part(s) to the building here: ${items.map(describe).join('; ')}`);
+  }
+
+  /** Adds or updates the outline from the footprint, then the tiers on it as parts. */
+  function addFootprint(ctx, loc, primary, candidates, forceNew) {
+    const plan = classify(ctx, loc, primary, forceNew);
+    if (plan.kind === 'conflict') {
+      toast(
+        'An existing building here differs a lot in size from the footprint. Nothing changed. ' +
+          'Use Alt+Ctrl+click to create a new one.',
+      );
+      return;
+    }
+    const tiers = overlappingParts(primary, candidates);
+    if (plan.kind === 'container') {
+      addToContainer(ctx, plan, primary, tiers, candidates);
+      return;
+    }
+
+    let outlineId;
+    if (plan.kind === 'update') {
+      const action = replaceGeometryAction(ctx, plan.outline, primary, false);
       if (!action) {
         toast('Footprint has too few points.');
-        return false;
+        return;
       }
       ctx.perform(action, 'Update building outline from Rio buildings service');
-      ctx.select([existing.way.id]);
-      toast(`Updated the existing building outline.${hint}`);
-      return true;
+      outlineId = plan.outline.id;
+    } else {
+      const built = newBuildingActions(ctx, primary, outlineTags(primary.props));
+      if (!built) {
+        toast('Footprint has too few points.');
+        return;
+      }
+      ctx.perform(...built.actions, 'Add building from Rio buildings service');
+      outlineId = built.wayId;
     }
+    ctx.select([outlineId]);
 
-    const outlineTags = buildTags(primary.props, false);
-    if (skipHeight) delete outlineTags.height;
-    const built = newBuildingActions(ctx, primary, outlineTags);
-    if (!built) {
-      toast('Footprint has too few points.');
-      return false;
+    const cluster = [primary, ...tiers];
+    const todo = tiers.filter((tier) => !isMappedPart(ctx, tier));
+    const needGround = tiers.length > 0 && !isMappedPart(ctx, primary);
+    const verb = plan.kind === 'update' ? 'Updated the existing building outline' : `Building added (${describe(primary)})`;
+    if (!todo.length && !needGround) {
+      toast(`${verb}.`);
+      return;
     }
-    ctx.perform(...built.actions, 'Add building from Rio buildings service');
-    ctx.select([built.wayId]);
-    toast(`Building added (${describe(primary)}).${hint}`);
-    return true;
+    const outline = ctx.graph().entity(outlineId);
+    const groundTags = needGround ? partTags(primary, cluster) : null;
+    const top = Math.max(...cluster.map(heightOf));
+    const result = addPartsTo(ctx, outlineId, todo, (item) => partTags(item, cluster), groundTags, top);
+    if (!result) {
+      toast(`${verb}.`);
+      return;
+    }
+    ctx.perform(...result.actions, 'Add building parts from Rio buildings service');
+    ctx.select([outline.id]);
+    toast(`${verb} with ${result.described.length} part(s).`);
   }
 
   async function onClick(event) {
@@ -843,19 +1053,7 @@
         return;
       }
       const primary = choosePrimary(nearby, candidates);
-      const withParts = !event[CONFIG.outlineOnlyKey];
-      const hasParts = withParts && pendingParts(ctx, primary, candidates).length > 0;
-      ctx.batch(() => {
-        const done = updateOrCreate(
-          ctx,
-          loc,
-          primary,
-          candidates,
-          Boolean(event[CONFIG.forceNewKey]),
-          hasParts,
-        );
-        if (done && hasParts) addParts(ctx, primary, candidates);
-      });
+      ctx.batch(() => addFootprint(ctx, loc, primary, candidates, Boolean(event[CONFIG.forceNewKey])));
     } catch (err) {
       console.error('[building-picker]', err);
       toast(`Request failed: ${err.message}`);
@@ -918,10 +1116,12 @@
 
   function previewAction(ctx, target) {
     const { primary, candidates, loc } = target;
-    const existing = findExistingBuilding(ctx, representativePoints(primary, loc));
-    const parts = pendingParts(ctx, primary, candidates).length;
-    const base = existing ? 'Click: update outline' : 'Click: add building';
-    return parts ? `${base} + ${parts} part(s)` : base;
+    const plan = classify(ctx, loc, primary, false);
+    if (plan.kind === 'conflict') return 'Existing building differs in size: nothing will change';
+    const pending = pendingParts(ctx, primary, candidates).length;
+    if (plan.kind === 'container') return `Click: add as part of the building here (+${pending} on it)`;
+    const base = plan.kind === 'update' ? 'Click: update outline' : 'Click: add building';
+    return pending ? `${base} + ${pending} part(s)` : base;
   }
 
   function drawPreview() {
@@ -1055,7 +1255,7 @@
     document.addEventListener('mousedown', onPointerPhase, true);
     document.addEventListener('mouseup', onPointerPhase, true);
     document.addEventListener('click', onClick, true);
-    toast('Building picker ready. Hold Alt to preview, click to add. Alt+Shift: outline only. Alt+Ctrl: force new.');
+    toast('Building picker ready. Hold Alt to preview, click to add. Alt+Ctrl: force a new building.');
   }
 
   if (window.__buildingPickerExpose) {
@@ -1073,6 +1273,9 @@
       supportOf,
       isMappedPart,
       isBase,
+      createSnapper,
+      classify,
+      addFootprint,
       newBuildingActions,
       replaceGeometryAction,
       findExistingBuilding,
