@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         iD building picker (Rio edificacoes)
 // @namespace    id-geojson-building-picker
-// @version      0.9.4
+// @version      0.9.5
 // @updateURL    https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @downloadURL  https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @description  Hold Alt over a building in iD or Rapid to preview its footprint from the Rio de Janeiro buildings service, then click to add it. A footprint inside an existing building becomes a building:part of it, tiers on top become parts, and new vertices connect to nodes and edges already there. Alt+Ctrl+click always creates a new building. Alt+right click opens the editor's own context menu to add one footprint at a time.
@@ -1225,11 +1225,17 @@
       hover.svg.appendChild(polygon);
     });
     hover.svg.style.display = 'block';
-    hover.label.textContent = target.text;
-    hover.label.style.display = 'block';
-    hover.label.style.left = `${hover.x + 16}px`;
-    hover.label.style.top = `${hover.y + 18}px`;
-    document.documentElement.classList.add('building-picker-armed');
+    // Hovering a menu entry only outlines the footprints: the menu has its own popover.
+    if (target.text) {
+      hover.label.textContent = target.text;
+      hover.label.style.display = 'block';
+      hover.label.style.left = `${hover.x + 16}px`;
+      hover.label.style.top = `${hover.y + 18}px`;
+      document.documentElement.classList.add('building-picker-armed');
+    } else {
+      hover.label.style.display = 'none';
+      document.documentElement.classList.remove('building-picker-armed');
+    }
     hover.frame = requestAnimationFrame(drawPreview);
   }
 
@@ -1382,7 +1388,7 @@
 
   function outlineOnMap(shapes, text) {
     ensurePreviewElements();
-    hover.target = { primary: shapes.primary, parts: shapes.parts, text };
+    hover.target = { primary: shapes.primary, parts: shapes.parts, text: '' };
     cancelAnimationFrame(hover.frame);
     drawPreview();
   }
