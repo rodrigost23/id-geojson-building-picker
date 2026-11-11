@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         iD building picker (Rio edificacoes)
 // @namespace    id-geojson-building-picker
-// @version      0.9.5
+// @version      0.9.6
 // @updateURL    https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @downloadURL  https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @description  Hold Alt over a building in iD or Rapid to preview its footprint from the Rio de Janeiro buildings service, then click to add it. A footprint inside an existing building becomes a building:part of it, tiers on top become parts, and new vertices connect to nodes and edges already there. Alt+Ctrl+click always creates a new building. Alt+right click opens the editor's own context menu to add one footprint at a time.
@@ -911,11 +911,16 @@
     if (forceNew) return { kind: 'create' };
     const found = findExistingBuilding(ctx, representativePoints(primary, loc));
     if (!found) return { kind: 'create' };
+    // A building that only touches the footprint at a corner is another building.
+    const existing = { ring: found.ring };
+    if (!insideRing(primary, found.ring) && !insideRing(existing, primary.ring)) return { kind: 'create' };
     const ratio = primary.area / ringArea(found.ring);
     if (ratio >= 0.8 && ratio <= 1.25) return { kind: 'update', outline: found.way };
     if (ratio < 0.8 && insideRing(primary, found.ring)) {
       return { kind: 'container', outline: found.way, ring: found.ring };
     }
+    // A much smaller building inside the footprint is another building: this one is new.
+    if (ratio > 3 && insideRing({ ring: found.ring }, primary.ring)) return { kind: 'create', inside: found.way };
     return { kind: 'conflict', outline: found.way };
   }
 
@@ -1214,6 +1219,20 @@
       ...target.parts.map((part, i) => ({ part, color: PREVIEW_COLORS[i % PREVIEW_COLORS.length], width: 2, fill: 0.18 })),
       { part: target.primary, color: '#0a84ff', width: 3, fill: 0.28 },
     ];
+    [
+      { ring: target.replaced, color: '#ff453a' },
+      { ring: target.keep, color: '#ffffff' },
+    ].forEach(({ ring, color }) => {
+      if (!ring) return;
+      const outline = document.createElementNS(SVG_NS, 'polygon');
+      outline.setAttribute('points', toPoints(ring));
+      outline.setAttribute('fill', color);
+      outline.setAttribute('fill-opacity', '0.12');
+      outline.setAttribute('stroke', color);
+      outline.setAttribute('stroke-width', '3');
+      outline.setAttribute('stroke-dasharray', '7 5');
+      hover.svg.appendChild(outline);
+    });
     shapes.forEach(({ part, color, width, fill }) => {
       const polygon = document.createElementNS(SVG_NS, 'polygon');
       polygon.setAttribute('points', toPoints(part.ring));
@@ -1324,28 +1343,47 @@
 
   const MENU_PREFIX = 'building-picker-';
   const MENU_MAX_ITEMS = 12;
-  const MENU_MAX_ENTRIES = 2 * MENU_MAX_ITEMS + 1;
   let menuState = null;
 
-  function ensureMenuIcons() {
-    if (document.getElementById('building-picker-icons')) return;
+  const MENU_ICONS = {
+    default: ['maki-building'],
+    set: ['roentgen-building_container', 'maki-building'],
+    plain: ['maki-building-alt1', 'maki-building'],
+    part: ['fas-puzzle-piece', 'fas-cube', 'maki-building-alt1'],
+    single: ['maki-square-stroked', 'maki-building'],
+    replace: ['iD-operation-reverse', 'rapid-operation-reverse', 'maki-building'],
+  };
+
+  /** Each menu entry gets the editor's own icon for its kind, with the plus sign as a last resort. */
+  function setMenuIcons(kinds) {
+    const old = document.getElementById('building-picker-icons');
+    if (old) old.remove();
     const svg = document.createElementNS(SVG_NS, 'svg');
     svg.id = 'building-picker-icons';
     svg.setAttribute('width', '0');
     svg.setAttribute('height', '0');
     svg.style.cssText = 'position:absolute;width:0;height:0;overflow:hidden;';
-    for (let i = 0; i <= MENU_MAX_ENTRIES; i++) {
+    kinds.forEach((kind, i) => {
+      const target = (MENU_ICONS[kind] || []).find((id) => document.getElementById(id));
       ['iD-operation-', 'rapid-operation-'].forEach((prefix) => {
         const symbol = document.createElementNS(SVG_NS, 'symbol');
         symbol.id = `${prefix}${MENU_PREFIX}${i}`;
         symbol.setAttribute('viewBox', '0 0 20 20');
-        const path = document.createElementNS(SVG_NS, 'path');
-        path.setAttribute('d', 'M9 4h2v5h5v2h-5v5H9v-5H4V9h5z');
-        path.setAttribute('fill', 'currentColor');
-        symbol.appendChild(path);
+        if (target) {
+          const use = document.createElementNS(SVG_NS, 'use');
+          use.setAttribute('href', `#${target}`);
+          use.setAttribute('width', '20');
+          use.setAttribute('height', '20');
+          symbol.appendChild(use);
+        } else {
+          const path = document.createElementNS(SVG_NS, 'path');
+          path.setAttribute('d', 'M9 4h2v5h5v2h-5v5H9v-5H4V9h5z');
+          path.setAttribute('fill', 'currentColor');
+          symbol.appendChild(path);
+        }
         svg.appendChild(symbol);
       });
-    }
+    });
     document.body.appendChild(svg);
   }
 
@@ -1388,7 +1426,7 @@
 
   function outlineOnMap(shapes, text) {
     ensurePreviewElements();
-    hover.target = { primary: shapes.primary, parts: shapes.parts, text: '' };
+    hover.target = { ...shapes, text: '' };
     cancelAnimationFrame(hover.frame);
     drawPreview();
   }
@@ -1416,6 +1454,7 @@
     const plan = classify(ctx, loc, candidate, false);
     if (plan.kind === 'container') return 'Added as a part of the building here.';
     if (plan.kind === 'update') return 'Updates the outline of the building here.';
+    if (plan.inside) return 'Creates a new building. The smaller building inside it stays as it is.';
     return 'Creates a new building.';
   }
 
@@ -1473,10 +1512,13 @@
           const plan = classify(ctx, loc, candidate, false);
           const shapes = { primary: candidate, parts: above };
           const text = above.length ? `${describe(candidate)} + ${above.length}` : describe(candidate);
+          const existingRing = plan.outline ? ctx.graph().childNodes(plan.outline).map((node) => node.loc) : null;
           const variants = [
             {
               title: plan.kind === 'container' ? `${base} (part)` : base,
               tooltip: `${facts} ${planText(ctx, loc, candidate)}`,
+              icon: plan.kind === 'container' ? 'part' : above.length ? 'set' : 'plain',
+              shapes: plan.kind === 'container' && existingRing ? { ...shapes, keep: existingRing } : shapes,
               run: () => addFootprint(ctx, loc, candidate, candidates, false, above),
             },
           ];
@@ -1491,6 +1533,8 @@
             variants.push({
               title: `${Math.round(tallest * 10) / 10} m · ${candidate.code} (single)`,
               tooltip: `${facts} One building without parts, as tall as the tallest of them.`,
+              icon: 'single',
+              shapes: { primary: candidate, parts: [], replaced: plan.outline && plan.kind !== 'update' ? existingRing : null },
               run: () => addFootprint(ctx, loc, candidate, candidates, false, above, false, true),
             });
           }
@@ -1498,11 +1542,13 @@
             variants.push({
               title: `${base} (replace)`,
               tooltip: `${facts} Replaces the outline of the building here with this footprint.`,
+              icon: 'replace',
+              shapes: { ...shapes, replaced: existingRing },
               run: () => addFootprint(ctx, loc, candidate, candidates, false, above, true),
             });
           }
           return variants.map((variant) => ({
-            shapes,
+            shapes: variant.shapes || shapes,
             text,
             variant,
           }));
@@ -1514,7 +1560,7 @@
           entry.operation = menuOperation(i, entry.variant.title, entry.variant.tooltip, finish(entry.variant.run));
         }
       });
-      ensureMenuIcons();
+      setMenuIcons(entries.map((entry) => (entry.variant ? entry.variant.icon : 'default')));
       menuState = {
         onOutside: (e) => {
           if (!(e.target instanceof Element) || !e.target.closest('.edit-menu')) closeChoiceMenu();
