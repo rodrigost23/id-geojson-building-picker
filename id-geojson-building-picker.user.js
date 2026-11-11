@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         iD building picker (Rio edificacoes)
 // @namespace    id-geojson-building-picker
-// @version      0.8.1
+// @version      0.9.0
 // @updateURL    https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @downloadURL  https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
-// @description  Hold Alt over a building in iD or Rapid to preview its footprint from the Rio de Janeiro buildings service, then click to add it. A footprint inside an existing building becomes a building:part of it, tiers on top become parts, and new vertices connect to nodes and edges already there. Alt+Ctrl+click always creates a new building.
+// @description  Hold Alt over a building in iD or Rapid to preview its footprint from the Rio de Janeiro buildings service, then click to add it. A footprint inside an existing building becomes a building:part of it, tiers on top become parts, and new vertices connect to nodes and edges already there. Alt+Ctrl+click always creates a new building. Alt+right click opens the editor's own context menu to add one footprint at a time.
 // @match        https://www.openstreetmap.org/id*
 // @match        https://ideditor.netlify.app/*
 // @match        https://ideditor-release.netlify.app/*
@@ -153,6 +153,9 @@
       projection: raw.projection,
       project: (loc) => raw.projection(loc),
       mapNode: () => raw.container().select('.main-map').node(),
+      /** Opens the editor's own context menu at a point of the map, in map pixels. */
+      showMenu: (point, loc, operations) => raw.ui().showEditMenu(point, 'rightclick', operations),
+      closeMenu: () => raw.ui().closeEditMenu(),
     };
   }
 
@@ -203,6 +206,17 @@
         Array.from(document.querySelectorAll('.supersurface canvas')).find(
           (el) => el.getBoundingClientRect().width > 0,
         ) || document.querySelector('.main-map'),
+      showMenu: (point, loc, operations) => {
+        const ui = raw.systems.ui;
+        ui.EditMenu.close();
+        ui.EditMenu.anchorLoc(loc).triggerType('rightclick').operations(operations);
+        ui.Overmap.$parent.call(ui.EditMenu);
+      },
+      closeMenu: () => {
+        raw.systems.ui.EditMenu.close();
+        const stale = document.querySelector('.over-map .edit-menu');
+        if (stale) stale.remove();
+      },
     };
   }
 
@@ -797,9 +811,21 @@
     event.stopPropagation();
   }
 
+  /** Alt + right button on the map: opens the list of footprints to choose from. */
+  function isChoiceGesture(ctx, event) {
+    const mapNode = mapNodeOf(ctx);
+    return Boolean(
+      event[CONFIG.modifierKey] &&
+        event.button === 2 &&
+        mapNode &&
+        event.target instanceof Node &&
+        mapNode.contains(event.target),
+    );
+  }
+
   function onPointerPhase(event) {
     const ctx = getContext();
-    if (ctx && shouldHandle(ctx, event)) swallow(event);
+    if (ctx && (shouldHandle(ctx, event) || isChoiceGesture(ctx, event))) swallow(event);
   }
 
   function describe(candidate) {
@@ -981,8 +1007,10 @@
   }
 
   /** Adds or updates the outline from the footprint, then the tiers on it as parts. */
-  function addFootprint(ctx, loc, primary, candidates, forceNew) {
-    const plan = classify(ctx, loc, primary, forceNew);
+  function addFootprint(ctx, loc, primary, candidates, forceNew, only = false) {
+    let plan = classify(ctx, loc, primary, forceNew);
+    // A footprint picked on purpose from the menu is added even when its size differs.
+    if (plan.kind === 'conflict' && only) plan = { kind: 'create' };
     if (plan.kind === 'conflict') {
       toast(
         'An existing building here differs a lot in size from the footprint. Nothing changed. ' +
@@ -990,7 +1018,7 @@
       );
       return;
     }
-    const tiers = overlappingParts(primary, candidates);
+    const tiers = only ? [] : overlappingParts(primary, candidates);
     if (plan.kind === 'container') {
       addToContainer(ctx, plan, primary, tiers, candidates);
       return;
@@ -1230,6 +1258,7 @@
     if (!ctx) return;
     hover.x = event.clientX;
     hover.y = event.clientY;
+    if (menuState) return;
     const mapNode = mapNodeOf(ctx);
     hover.inMap = Boolean(
       mapNode && event.target instanceof Node && mapNode.contains(event.target),
@@ -1254,7 +1283,159 @@
     }
   }
 
+  // Alt + right click. The footprints under the cursor are listed in the editor's own
+  // context menu, so each one can be added alone. Hovering an item outlines it on the map.
+
+  const MENU_PREFIX = 'building-picker-';
+  const MENU_MAX_ITEMS = 12;
+  let menuState = null;
+
+  function ensureMenuIcons() {
+    if (document.getElementById('building-picker-icons')) return;
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.id = 'building-picker-icons';
+    svg.setAttribute('width', '0');
+    svg.setAttribute('height', '0');
+    svg.style.cssText = 'position:absolute;width:0;height:0;overflow:hidden;';
+    for (let i = 0; i <= MENU_MAX_ITEMS; i++) {
+      ['iD-operation-', 'rapid-operation-'].forEach((prefix) => {
+        const symbol = document.createElementNS(SVG_NS, 'symbol');
+        symbol.id = `${prefix}${MENU_PREFIX}${i}`;
+        symbol.setAttribute('viewBox', '0 0 20 20');
+        const path = document.createElementNS(SVG_NS, 'path');
+        path.setAttribute('d', 'M9 4h2v5h5v2h-5v5H9v-5H4V9h5z');
+        path.setAttribute('fill', 'currentColor');
+        symbol.appendChild(path);
+        svg.appendChild(symbol);
+      });
+    }
+    document.body.appendChild(svg);
+  }
+
+  function menuOperation(index, title, tooltip, run) {
+    const operation = () => run();
+    operation.id = `${MENU_PREFIX}${index}`;
+    operation.title = title;
+    operation.keys = [];
+    operation.tooltip = () => tooltip;
+    operation.annotation = () => title;
+    operation.disabled = () => false;
+    operation.available = () => true;
+    return operation;
+  }
+
+  function closeChoiceMenu() {
+    if (!menuState) return;
+    const state = menuState;
+    menuState = null;
+    document.removeEventListener('pointerdown', state.onOutside, true);
+    document.removeEventListener('keydown', state.onEscape, true);
+    hidePreviewShapes();
+    const ctx = getContext();
+    if (ctx) ctx.closeMenu();
+  }
+
+  function outlineOnMap(shapes, text) {
+    ensurePreviewElements();
+    hover.target = { primary: shapes.primary, parts: shapes.parts, text };
+    cancelAnimationFrame(hover.frame);
+    drawPreview();
+  }
+
+  function planText(ctx, loc, candidate) {
+    const plan = classify(ctx, loc, candidate, false);
+    if (plan.kind === 'container') return 'Added as a part of the building here.';
+    if (plan.kind === 'update') return 'Updates the outline of the building here.';
+    return 'Creates a new building.';
+  }
+
+  async function onContextMenu(event) {
+    const ctx = getContext();
+    if (!ctx || !isChoiceGesture(ctx, event)) return;
+    swallow(event);
+    if (busy) return;
+    hidePreview();
+    closeChoiceMenu();
+
+    const rect = mapNodeOf(ctx).getBoundingClientRect();
+    const x = event.clientX - rect.left;
+    const y = event.clientY - rect.top;
+    const loc = ctx.projection.invert([x, y]);
+    const radius = Math.min(
+      Math.max(CONFIG.searchRadiusPx * metersPerPixel(ctx, x, y), 0.5),
+      CONFIG.maxRadiusMeters,
+    );
+
+    busy = true;
+    try {
+      const candidates = await fetchCandidates(loc, CONFIG.maxRadiusMeters);
+      const nearby = candidates.filter((c) => c.distance <= radius + 0.05);
+      if (!nearby.length) {
+        toast('No building footprint near this point.');
+        return;
+      }
+      const primary = choosePrimary(nearby, candidates);
+      const everything = { primary, parts: overlappingParts(primary, candidates) };
+      const ordered = [...nearby].sort((a, b) => heightOf(a) - heightOf(b)).slice(0, MENU_MAX_ITEMS);
+      const finish = (fn) => () => {
+        closeChoiceMenu();
+        ctx.batch(fn);
+      };
+      const entries = [
+        {
+          shapes: everything,
+          text: describe(primary),
+          operation: menuOperation(
+            0,
+            'All here',
+            `${describe(primary)} and the parts on it. Same as Alt+click.`,
+            finish(() => addFootprint(ctx, loc, primary, candidates, false)),
+          ),
+        },
+        ...ordered.map((candidate, i) => {
+          const height = heightValue(candidate.props);
+          return {
+            shapes: { primary: candidate, parts: [] },
+            text: describe(candidate),
+            operation: menuOperation(
+              i + 1,
+              `${height ? `${height} m` : 'n/a'} · ${candidate.code}`,
+              `${describe(candidate)}, ${Math.round(candidate.area)} m². ${planText(ctx, loc, candidate)}`,
+              finish(() => addFootprint(ctx, loc, candidate, candidates, false, true)),
+            ),
+          };
+        }),
+      ];
+
+      ensureMenuIcons();
+      menuState = {
+        onOutside: (e) => {
+          if (!(e.target instanceof Element) || !e.target.closest('.edit-menu')) closeChoiceMenu();
+        },
+        onEscape: (e) => {
+          if (e.key === 'Escape') closeChoiceMenu();
+        },
+      };
+      document.addEventListener('pointerdown', menuState.onOutside, true);
+      document.addEventListener('keydown', menuState.onEscape, true);
+      ctx.showMenu([x, y], loc, entries.map((entry) => entry.operation));
+      entries.forEach((entry) => {
+        const item = document.querySelector(`.edit-menu-item-${entry.operation.id}`);
+        if (!item) return;
+        item.addEventListener('mouseenter', () => outlineOnMap(entry.shapes, entry.text));
+        item.addEventListener('mouseleave', () => hidePreviewShapes());
+      });
+    } catch (err) {
+      console.error('[building-picker]', err);
+      toast(`Request failed: ${err.message}`);
+    } finally {
+      busy = false;
+      hover.cache = null;
+    }
+  }
+
   function start() {
+    document.addEventListener('contextmenu', onContextMenu, true);
     document.addEventListener('pointermove', updateHover, true);
     document.addEventListener('keydown', onKey, true);
     document.addEventListener('keyup', onKey, true);
@@ -1264,7 +1445,7 @@
     document.addEventListener('mousedown', onPointerPhase, true);
     document.addEventListener('mouseup', onPointerPhase, true);
     document.addEventListener('click', onClick, true);
-    toast('Building picker ready. Hold Alt to preview, click to add. Alt+Ctrl: force a new building.');
+    toast('Building picker ready. Hold Alt to preview, click to add. Alt+Ctrl: force a new building. Alt+right click: choose.');
   }
 
   if (window.__buildingPickerExpose) {
