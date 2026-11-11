@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         iD building picker (Rio edificacoes)
 // @namespace    id-geojson-building-picker
-// @version      0.9.8
+// @version      0.9.9
 // @updateURL    https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @downloadURL  https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @description  Hold Alt over a building in iD or Rapid to preview its footprint from the Rio de Janeiro buildings service, then click to add it. A footprint inside an existing building becomes a building:part of it, tiers on top become parts, and new vertices connect to nodes and edges already there. Alt+Ctrl+click always creates a new building. Alt+right click opens the editor's own context menu to add one footprint at a time.
@@ -169,6 +169,7 @@
         osmNode: rapid.osmNode,
         osmWay: rapid.osmWay,
         actionAddEntity: rapid.actionAddEntity,
+        actionDeleteWay: rapid.actionDeleteWay,
         geoExtent: Extent,
       },
       graph: () => editor.staging.graph,
@@ -863,6 +864,24 @@
     return tags;
   }
 
+  /** The building parts mapped inside an existing building outline. */
+  function partsInside(ctx, outline) {
+    const graph = ctx.graph();
+    const iD = (ctx && ctx.lib) || window.iD;
+    const ring = graph.childNodes(outline).map((node) => node.loc);
+    const bounds = ringBounds(ring);
+    const extent = new iD.geoExtent([bounds[0], bounds[1]], [bounds[2], bounds[3]]);
+    return ctx.history().intersects(extent).filter((entity) => {
+      if (entity.type !== 'way' || entity.id === outline.id || !entity.tags || !entity.tags['building:part']) return false;
+      try {
+        const partRing = graph.childNodes(entity).map((node) => node.loc);
+        return partRing.length >= 4 && insideRing({ ring: partRing }, ring);
+      } catch (error) {
+        return false;
+      }
+    });
+  }
+
   function isMappedPart(ctx, candidate) {
     return Boolean(
       findExistingWay(
@@ -1050,13 +1069,22 @@
     }
 
     let outlineId;
+    let removed = 0;
     if (plan.kind === 'update') {
       const action = replaceGeometryAction(ctx, plan.outline, primary, false);
       if (!action) {
         toast('Footprint has too few points.');
         return;
       }
-      ctx.perform(action, 'Update building outline from Rio buildings service');
+      // A building replaced on purpose also loses the parts it had.
+      const iD = (ctx && ctx.lib) || window.iD;
+      const old = replace || single ? partsInside(ctx, plan.outline) : [];
+      removed = old.length;
+      ctx.perform(
+        ...old.map((part) => iD.actionDeleteWay(part.id)),
+        action,
+        'Update building outline from Rio buildings service',
+      );
       outlineId = plan.outline.id;
     } else {
       const built = newBuildingActions(ctx, primary, outlineTags(primary.props));
@@ -1075,14 +1103,20 @@
       if (height && way.tags.height !== height) {
         ctx.perform((g) => g.replace(g.entity(outlineId).update({ tags: { ...g.entity(outlineId).tags, height } })), 'Set building height from Rio buildings service');
       }
-      toast(`${plan.kind === 'update' ? 'Updated the existing building' : 'Building added'} as a single building${height ? `, ${height} m` : ''}.`);
+      toast(
+        `${plan.kind === 'update' ? 'Updated the existing building' : 'Building added'} as a single building` +
+          `${height ? `, ${height} m` : ''}${removed ? `, removed ${removed} part(s)` : ''}.`,
+      );
       return;
     }
 
     const cluster = [primary, ...tiers];
     const todo = tiers.filter((tier) => !isMappedPart(ctx, tier));
     const needGround = tiers.length > 0 && !isMappedPart(ctx, primary);
-    const verb = plan.kind === 'update' ? 'Updated the existing building outline' : `Building added (${describe(primary)})`;
+    const verb =
+      plan.kind === 'update'
+        ? `Updated the existing building outline${removed ? ` and removed ${removed} part(s)` : ''}`
+        : `Building added (${describe(primary)})`;
     if (!todo.length && !needGround) {
       toast(`${verb}.`);
       return;
@@ -1769,10 +1803,13 @@
               run: () => addFootprint(ctx, loc, candidate, candidates, false, above, false, true),
             });
           }
-          if (plan.kind === 'container' || plan.kind === 'conflict') {
+          const oldParts = plan.outline ? partsInside(ctx, plan.outline).length : 0;
+          if (plan.kind === 'container' || plan.kind === 'conflict' || (plan.kind === 'update' && oldParts)) {
             variants.push({
               title: `${base} (replace)`,
-              tooltip: `${facts} Replaces the outline of the building here with this footprint.`,
+              tooltip:
+                `${facts} Replaces the building here with this footprint: its outline takes the new shape` +
+                `${oldParts ? ` and its ${oldParts} part(s) are removed` : ''}.`,
               icon: 'replace',
               shapes: { ...shapes, replaced: existingRing },
               run: () => addFootprint(ctx, loc, candidate, candidates, false, above, true),
