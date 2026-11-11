@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         iD building picker (Rio edificacoes)
 // @namespace    id-geojson-building-picker
-// @version      0.9.3
+// @version      0.9.4
 // @updateURL    https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @downloadURL  https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @description  Hold Alt over a building in iD or Rapid to preview its footprint from the Rio de Janeiro buildings service, then click to add it. A footprint inside an existing building becomes a building:part of it, tiers on top become parts, and new vertices connect to nodes and edges already there. Alt+Ctrl+click always creates a new building. Alt+right click opens the editor's own context menu to add one footprint at a time.
@@ -1022,8 +1022,10 @@
   }
 
   /** Adds or updates the outline from the footprint, then the tiers on it as parts. */
-  function addFootprint(ctx, loc, primary, candidates, forceNew, tiersOverride = null, replace = false) {
+  function addFootprint(ctx, loc, primary, candidates, forceNew, tiersOverride = null, replace = false, single = false) {
     let plan = classify(ctx, loc, primary, forceNew);
+    // One building without parts: the existing outline, if any, takes this footprint.
+    if (single && plan.outline) plan = { kind: 'update', outline: plan.outline };
     // Picked on purpose to replace: the existing outline takes the shape of the footprint.
     if (replace && plan.outline && plan.kind !== 'update') plan = { kind: 'update', outline: plan.outline };
     // A set picked on purpose from the menu is added even when its size differs.
@@ -1036,6 +1038,7 @@
       return;
     }
     const tiers = tiersOverride || overlappingParts(primary, candidates);
+    const tallest = Math.max(...[primary, ...tiers].map(heightOf));
     if (plan.kind === 'container') {
       addToContainer(ctx, plan, primary, tiers, candidates);
       return;
@@ -1060,6 +1063,16 @@
       outlineId = built.wayId;
     }
     ctx.select([outlineId]);
+
+    if (single) {
+      const way = ctx.graph().entity(outlineId);
+      const height = tallest >= CONFIG.minHeight ? String(Math.round(tallest * 10) / 10) : null;
+      if (height && way.tags.height !== height) {
+        ctx.perform((g) => g.replace(g.entity(outlineId).update({ tags: { ...g.entity(outlineId).tags, height } })), 'Set building height from Rio buildings service');
+      }
+      toast(`${plan.kind === 'update' ? 'Updated the existing building' : 'Building added'} as a single building${height ? `, ${height} m` : ''}.`);
+      return;
+    }
 
     const cluster = [primary, ...tiers];
     const todo = tiers.filter((tier) => !isMappedPart(ctx, tier));
@@ -1461,6 +1474,20 @@
               run: () => addFootprint(ctx, loc, candidate, candidates, false, above),
             },
           ];
+          const sameAsDefault =
+            candidate.key === primary.key &&
+            plan.kind !== 'container' &&
+            plan.kind !== 'conflict' &&
+            above.length === overlappingParts(primary, candidates).length;
+          if (sameAsDefault) variants.pop();
+          if (above.length) {
+            const tallest = Math.max(heightOf(candidate), ...above.map(heightOf));
+            variants.push({
+              title: `${Math.round(tallest * 10) / 10} m · ${candidate.code} (single)`,
+              tooltip: `${facts} One building without parts, as tall as the tallest of them.`,
+              run: () => addFootprint(ctx, loc, candidate, candidates, false, above, false, true),
+            });
+          }
           if (plan.kind === 'container' || plan.kind === 'conflict') {
             variants.push({
               title: `${base} (replace)`,
