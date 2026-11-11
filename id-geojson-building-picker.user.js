@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         iD building picker (Rio edificacoes)
 // @namespace    id-geojson-building-picker
-// @version      0.9.0
+// @version      0.9.1
 // @updateURL    https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @downloadURL  https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @description  Hold Alt over a building in iD or Rapid to preview its footprint from the Rio de Janeiro buildings service, then click to add it. A footprint inside an existing building becomes a building:part of it, tiers on top become parts, and new vertices connect to nodes and edges already there. Alt+Ctrl+click always creates a new building. Alt+right click opens the editor's own context menu to add one footprint at a time.
@@ -1007,10 +1007,10 @@
   }
 
   /** Adds or updates the outline from the footprint, then the tiers on it as parts. */
-  function addFootprint(ctx, loc, primary, candidates, forceNew, only = false) {
+  function addFootprint(ctx, loc, primary, candidates, forceNew, tiersOverride = null) {
     let plan = classify(ctx, loc, primary, forceNew);
-    // A footprint picked on purpose from the menu is added even when its size differs.
-    if (plan.kind === 'conflict' && only) plan = { kind: 'create' };
+    // A set picked on purpose from the menu is added even when its size differs.
+    if (plan.kind === 'conflict' && tiersOverride) plan = { kind: 'create' };
     if (plan.kind === 'conflict') {
       toast(
         'An existing building here differs a lot in size from the footprint. Nothing changed. ' +
@@ -1018,7 +1018,7 @@
       );
       return;
     }
-    const tiers = only ? [] : overlappingParts(primary, candidates);
+    const tiers = tiersOverride || overlappingParts(primary, candidates);
     if (plan.kind === 'container') {
       addToContainer(ctx, plan, primary, tiers, candidates);
       return;
@@ -1342,6 +1342,25 @@
     drawPreview();
   }
 
+  /**
+   * The footprints that stand on this one: the ones overlapping it that come later in
+   * the order of height, with the larger footprint first among equal heights.
+   */
+  function stackAbove(item, candidates) {
+    const gain = (other) => heightOf(other) - heightOf(item);
+    const comesAfter = (other) =>
+      gain(other) > 0.05 || (Math.abs(gain(other)) <= 0.05 && other.area < item.area);
+    return candidates
+      .filter(
+        (other) =>
+          other.key !== item.key &&
+          comesAfter(other) &&
+          boundsOverlap(other.bounds, item.bounds) &&
+          (interiorShare(other, item) >= 0.5 || interiorShare(item, other) >= 0.5),
+      )
+      .sort((a, b) => heightOf(a) - heightOf(b));
+  }
+
   function planText(ctx, loc, candidate) {
     const plan = classify(ctx, loc, candidate, false);
     if (plan.kind === 'container') return 'Added as a part of the building here.';
@@ -1376,7 +1395,9 @@
       }
       const primary = choosePrimary(nearby, candidates);
       const everything = { primary, parts: overlappingParts(primary, candidates) };
-      const ordered = [...nearby].sort((a, b) => heightOf(a) - heightOf(b)).slice(0, MENU_MAX_ITEMS);
+      const ordered = [...nearby]
+        .sort((a, b) => (Math.abs(heightOf(a) - heightOf(b)) > 0.05 ? heightOf(a) - heightOf(b) : b.area - a.area))
+        .slice(0, MENU_MAX_ITEMS);
       const finish = (fn) => () => {
         closeChoiceMenu();
         ctx.batch(fn);
@@ -1387,21 +1408,24 @@
           text: describe(primary),
           operation: menuOperation(
             0,
-            'All here',
+            'Default',
             `${describe(primary)} and the parts on it. Same as Alt+click.`,
             finish(() => addFootprint(ctx, loc, primary, candidates, false)),
           ),
         },
         ...ordered.map((candidate, i) => {
           const height = heightValue(candidate.props);
+          const above = stackAbove(candidate, candidates);
+          const title = `${height ? `${height} m` : 'n/a'} · ${candidate.code}${above.length ? ` + ${above.length}` : ''}`;
+          const list = above.length ? ` With ${above.map(describe).join('; ')} on it.` : '';
           return {
-            shapes: { primary: candidate, parts: [] },
-            text: describe(candidate),
+            shapes: { primary: candidate, parts: above },
+            text: above.length ? `${describe(candidate)} + ${above.length}` : describe(candidate),
             operation: menuOperation(
               i + 1,
-              `${height ? `${height} m` : 'n/a'} · ${candidate.code}`,
-              `${describe(candidate)}, ${Math.round(candidate.area)} m². ${planText(ctx, loc, candidate)}`,
-              finish(() => addFootprint(ctx, loc, candidate, candidates, false, true)),
+              title,
+              `${describe(candidate)}, ${Math.round(candidate.area)} m².${list} ${planText(ctx, loc, candidate)}`,
+              finish(() => addFootprint(ctx, loc, candidate, candidates, false, above)),
             ),
           };
         }),
@@ -1471,6 +1495,7 @@
       findExistingBuilding,
       representativePoints,
       pendingParts,
+      stackAbove,
     };
   }
 
