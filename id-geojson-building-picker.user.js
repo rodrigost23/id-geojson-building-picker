@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         iD building picker (Rio edificacoes)
 // @namespace    id-geojson-building-picker
-// @version      0.10.1
+// @version      0.12.2
 // @updateURL    https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @downloadURL  https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
-// @description  Hold Alt over a building in iD or Rapid to preview its footprint from the Rio de Janeiro buildings service, then click to add it. A footprint inside an existing building becomes a building:part of it, tiers on top become parts, and new vertices connect to nodes and edges already there. Alt+Ctrl+click always creates a new building. Alt+right click opens the editor's own context menu to add one footprint at a time.
+// @description  Hold Alt over a building in iD or Rapid to preview its footprint from the Rio de Janeiro buildings service, then click to add it. A footprint inside an existing building becomes a building:part of it, tiers on top become parts, and new vertices connect to nodes and edges already there. Alt+Ctrl+click always creates a new building. Address, building levels and name come from the Rio cadastre and are filled by default, and every edit is credited to IPP in the object tag source and in the changeset source. Alt+Shift+click only updates the address and name of the building already mapped there. Alt+right click opens a panel (Alt+click on a footprint then changes its state) to choose the footprints, merge bases and roof pieces, and decide what happens to a building already mapped there.
 // @match        https://www.openstreetmap.org/id*
 // @match        https://ideditor.netlify.app/*
 // @match        https://ideditor-release.netlify.app/*
@@ -15,6 +15,8 @@
 
 (function () {
   'use strict';
+
+  const VERSION = '0.12.2';
 
   const CONFIG = {
     /** Modifier that must be held while clicking: altKey, ctrlKey, shiftKey or metaKey. */
@@ -46,6 +48,30 @@
       A104: { 'building:part': 'yes' },
       A105: { 'building:part': 'yes' },
     },
+    /** Feature types that are building bodies. Every other type is a part standing on a body. */
+    baseCodes: ['A101', 'A102', 'A113', 'A121'],
+    /** Feature types never brought in as parts. A ventilation shaft is a void, not a body. */
+    neverCodes: ['A112'],
+    /** Feature types left out of a building unless the user includes them. */
+    optionalCodes: ['A111', 'A114', 'A115', 'A116', 'A117', 'A120', 'H805'],
+    /** Value of building:part per feature type, when it is not yes. */
+    partKinds: { A119: 'roof', A120: 'roof' },
+    /** Roof pieces of two bases whose heights differ by at most this many meters are merged by default. */
+    unionDefaultSpread: 1,
+    /** A part that does not overlap a base but lies this close to it still belongs to that base. */
+    attachMeters: 1,
+    /** Cadastre layers that hold the door numbers and the street of each footprint (key CLNP). */
+    doorsUrl: 'https://pgeo3.rio.rj.gov.br/arcgis/rest/services/CadLog/Numero_de_porta/MapServer/0/query',
+    streetsUrl: 'https://pgeo3.rio.rj.gov.br/arcgis/rest/services/CadLog/Trechos_Logradouros/MapServer/0/query',
+    /** Values of addr:city and addr:state for every footprint of the service. */
+    city: 'Rio de Janeiro',
+    state: 'RJ',
+    /** Tags filled from the cadastre by default. A tag the building already has is never overwritten. */
+    addressFields: { street: true, number: true, suburb: true, city: true, postcode: true, levels: true, name: true },
+    /** Credited in the source tag of every object the script touches and in the changeset source. Empty to turn off. */
+    sourceTag: 'IPP',
+    /** Group names in the cadastre that are internal notes and not the name of a building. */
+    junkNames: /^(FDS\b|EM CONSTRU)/i,
     /** Order in which overlapping footprints are preferred as the main building. */
     typePriority: ['A101', 'A121', 'A113', 'A119', 'A120', 'A122', 'A103', 'A104', 'A105'],
     /**
@@ -70,6 +96,8 @@
     searchRadiusPx: 12,
     /** Upper limit for the search radius, in meters. */
     maxRadiusMeters: 15,
+    /** A footprint under the click that is larger than the search radius is searched whole, up to this far from its center. */
+    maxWidenMeters: 150,
     /** Existing nodes closer than this to a new vertex are kept instead of replaced. */
     reuseNodeMeters: 0.5,
     /** A new vertex closer than this to an existing building node becomes that same node. */
@@ -369,7 +397,207 @@
     const tags = { ...base };
     const height = heightValue(props);
     if (height) tags.height = height;
+    if (CONFIG.sourceTag) tags.source = CONFIG.sourceTag;
     return tags;
+  }
+
+  function withSource(tags) {
+    return CONFIG.sourceTag ? { ...tags, source: CONFIG.sourceTag } : tags;
+  }
+
+  /** Adds one value to a semicolon list, unless it is already there. */
+  function mergeSource(current, value) {
+    const parts = String(current || '').split(';').map((part) => part.trim()).filter(Boolean);
+    if (!value || parts.some((part) => part.toLowerCase() === value.toLowerCase())) return parts.join(';');
+    return [...parts, value].join(';');
+  }
+
+  /**
+   * Credits the source in the changeset the way iD does for the imagery it records: the
+   * value is merged into the source preference iD reads when the changeset is opened,
+   * and into the changeset itself when it is already open.
+   */
+  function addChangesetSource(ctx) {
+    const value = CONFIG.sourceTag;
+    if (!value) return;
+    try {
+      const iD = (ctx && ctx.lib) || window.iD;
+      const prefs = iD && iD.prefs;
+      if (typeof prefs === 'function') {
+        const date = Number(prefs('commentDate')) || 0;
+        // iD forgets the comment, hashtags and source after two days, and so does this.
+        if (date > Date.now() || Date.now() - date > 2 * 86400 * 1000) {
+          prefs('comment', null);
+          prefs('hashtags', null);
+          prefs('source', null);
+        }
+        prefs('source', mergeSource(prefs('source'), value));
+        prefs('commentDate', Date.now());
+      }
+      if (ctx.changeset && ctx.changeset.tags && typeof ctx.changeset.update === 'function') {
+        ctx.changeset = ctx.changeset.update({ tags: { ...ctx.changeset.tags, source: mergeSource(ctx.changeset.tags.source, value) } });
+      }
+    } catch (err) {
+      console.warn('[building-picker] could not set the changeset source', err);
+    }
+  }
+
+  // Address data. The footprint service holds a cadastre code (CLNP: six digits for the
+  // street, five for the door). Two cadastre layers turn it into street, number, suburb,
+  // postcode, number of floors and building name. Every request fails soft.
+
+  const addressCache = new Map();
+  const streetCache = new Map();
+
+  /** @returns {string | null} */
+  function clnpOf(item) {
+    const code = String((item.props && item.props.CLNP) || '').trim();
+    return /^\d{11}$/.test(code) ? code : null;
+  }
+
+  function sqlList(values) {
+    return values.map((value) => (typeof value === 'number' ? String(value) : `'${String(value).replace(/'/g, "''")}'`)).join(',');
+  }
+
+  async function queryRows(url, where, fields) {
+    const params = new URLSearchParams({ where, outFields: fields, returnGeometry: 'false', f: 'json' });
+    const response = await fetch(`${url}?${params.toString()}`);
+    if (!response.ok) throw new Error(`Service answered ${response.status}`);
+    const data = await response.json();
+    return (Array.isArray(data.features) ? data.features : []).map((feature) => feature.attributes || {});
+  }
+
+  function cleanText(value) {
+    const text = String(value == null ? '' : value).replace(/\s+/g, ' ').trim();
+    return text || null;
+  }
+
+  function formatPostcode(value) {
+    const digits = String(value == null ? '' : value).replace(/\D/g, '');
+    return digits.length === 8 ? `${digits.slice(0, 5)}-${digits.slice(5)}` : null;
+  }
+
+  /** The door row that describes the building itself: no complement, with a floor count. */
+  function pickDoor(rows) {
+    const score = (row) => (cleanText(row.compl_np) ? 0 : 2) + (Number(row.num_pavimentos) > 0 ? 1 : 0);
+    return rows.slice().sort((a, b) => score(b) - score(a))[0];
+  }
+
+  /** @param {any[]} items footprints of the service */
+  async function fetchAddresses(items) {
+    const wanted = [...new Set(items.map(clnpOf).filter(Boolean))].filter((code) => !addressCache.has(code)).slice(0, 80);
+    if (!wanted.length) return;
+    try {
+      const doors = await queryRows(
+        CONFIG.doorsUrl,
+        `clnp IN (${sqlList(wanted)})`,
+        'clnp,np,nome_grupo,num_pavimentos,cep,cod_trecho,compl_np',
+      );
+      const streets = [...new Set(doors.map((row) => row.cod_trecho).filter((id) => Number.isFinite(Number(id)) && !streetCache.has(Number(id))).map(Number))];
+      if (streets.length) {
+        const rows = await queryRows(CONFIG.streetsUrl, `cod_trecho IN (${sqlList(streets)})`, 'cod_trecho,completo,bairro');
+        streets.forEach((id) => streetCache.set(id, null));
+        rows.forEach((row) => streetCache.set(Number(row.cod_trecho), { street: cleanText(row.completo), suburb: cleanText(row.bairro) }));
+      }
+      wanted.forEach((code) => {
+        const rows = doors.filter((row) => String(row.clnp).trim() === code);
+        if (!rows.length) {
+          addressCache.set(code, null);
+          return;
+        }
+        const row = pickDoor(rows);
+        const street = streetCache.get(Number(row.cod_trecho)) || {};
+        const number = cleanText(row.np);
+        const name = cleanText(row.nome_grupo);
+        addressCache.set(code, {
+          street: street.street || null,
+          suburb: street.suburb || null,
+          number: number && Number(number) > 0 ? number : null,
+          postcode: formatPostcode(row.cep),
+          levels: Number(row.num_pavimentos) > 0 ? Number(row.num_pavimentos) : null,
+          name: name && !CONFIG.junkNames.test(name) ? name : null,
+        });
+      });
+    } catch (err) {
+      console.warn('[building-picker] address lookup failed', err);
+    }
+  }
+
+  /** @returns {any | null} */
+  function addressOf(item) {
+    const code = clnpOf(item);
+    return (code && addressCache.get(code)) || null;
+  }
+
+  /** The record of the first footprint in the list that has one. */
+  function addressFor(items) {
+    for (const item of items) {
+      const record = addressOf(item);
+      if (record) return record;
+    }
+    return null;
+  }
+
+  const FILL_KEYS = ['addr:street', 'addr:housenumber', 'addr:suburb', 'addr:city', 'addr:state', 'addr:postcode', 'building:levels', 'name'];
+
+  /** @returns {Record<string, string>} */
+  function addressTags(record, fields = CONFIG.addressFields) {
+    const tags = {};
+    if (!record) return tags;
+    if (fields.street && record.street) tags['addr:street'] = record.street;
+    if (fields.number && record.number) tags['addr:housenumber'] = record.number;
+    if (fields.suburb && record.suburb) tags['addr:suburb'] = record.suburb;
+    if (fields.city) {
+      tags['addr:city'] = CONFIG.city;
+      if (CONFIG.state) tags['addr:state'] = CONFIG.state;
+    }
+    if (fields.postcode && record.postcode) tags['addr:postcode'] = record.postcode;
+    if (fields.levels && record.levels) tags['building:levels'] = String(record.levels);
+    if (fields.name && record.name) tags.name = record.name;
+    return tags;
+  }
+
+  /** Adds the wanted tags the building does not have yet. A different value already there is kept. */
+  function fillMissing(tags, wanted) {
+    const out = { ...tags };
+    const set = [];
+    const kept = [];
+    FILL_KEYS.forEach((key) => {
+      if (!wanted[key]) return;
+      if (!out[key]) {
+        out[key] = wanted[key];
+        set.push(key);
+      } else if (out[key] !== wanted[key]) {
+        kept.push(key);
+      }
+    });
+    if (wanted.source) {
+      const merged = mergeSource(out.source, wanted.source);
+      if (merged !== (out.source || '')) {
+        out.source = merged;
+        set.push('source');
+      }
+    }
+    return { tags: out, set, kept };
+  }
+
+  /** Sets the address tags of a building that is already mapped, leaving its shape alone. */
+  function applyTagsOnly(ctx, wayId, wanted) {
+    const result = { set: [], kept: [] };
+    if (!Object.keys(wanted).length) return result;
+    ctx.perform((g) => {
+      const way = g.entity(wayId);
+      const filled = fillMissing(way.tags, wanted);
+      result.set = filled.set;
+      result.kept = filled.kept;
+      return filled.set.length ? g.replace(way.update({ tags: filled.tags })) : g;
+    }, 'Set address from Rio cadastre');
+    return result;
+  }
+
+  function tagsOnlyText(result) {
+    if (!result.set.length) return result.kept.length ? `Nothing to add, it already has ${result.kept.join(', ')}.` : 'Nothing to add.';
+    return `Set ${result.set.join(', ')}${result.kept.length ? `. Kept the existing ${result.kept.join(', ')}` : ''}.`;
   }
 
   /**
@@ -386,7 +614,7 @@
       spatialRel: 'esriSpatialRelIntersects',
       distance: String(radiusMeters),
       units: 'esriSRUnit_Meter',
-      outFields: `FID,${CONFIG.heightProperty},${CONFIG.typeProperty}`,
+      outFields: `FID,COD_LOTE,CLNP,${CONFIG.heightProperty},${CONFIG.typeProperty}`,
       outSR: '4326',
       returnGeometry: 'true',
       f: 'geojson',
@@ -413,6 +641,34 @@
       });
 
     return rankCandidates(candidates, loc);
+  }
+
+  /**
+   * The footprints near a point. When the point lies in a base that reaches beyond the search
+   * radius (a large condominium), the pieces standing on that base are fetched too, since a
+   * tower can be farther from the click than the radius.
+   */
+  async function fetchCandidatesWide(loc) {
+    const list = await fetchCandidates(loc, CONFIG.maxRadiusMeters);
+    const holders = list.filter((c) => c.distance <= 0.05 && CONFIG.baseCodes.includes(c.code));
+    const seen = new Set(list.map((c) => c.key));
+    const extra = [];
+    for (const holder of holders) {
+      const [minX, minY, maxX, maxY] = holder.bounds;
+      const corners = [[minX, minY], [minX, maxY], [maxX, minY], [maxX, maxY]];
+      if (Math.max(...corners.map((corner) => distanceMeters(loc, corner))) <= CONFIG.maxRadiusMeters) continue;
+      const center = [(minX + maxX) / 2, (minY + maxY) / 2];
+      const radius = Math.max(...corners.map((corner) => distanceMeters(center, corner))) + 2;
+      if (radius > CONFIG.maxWidenMeters) continue;
+      const more = await fetchCandidates(center, radius);
+      more.forEach((c) => {
+        if (seen.has(c.key) || CONFIG.baseCodes.includes(c.code)) return;
+        if (interiorShare(c, holder) < 0.3 && shareInside(c, holder) < 0.5) return;
+        seen.add(c.key);
+        extra.push(c);
+      });
+    }
+    return extra.length ? rankCandidates([...list, ...extra], loc) : list;
   }
 
   /** Recomputes distances to a point and sorts the nearest, highest priority first. */
@@ -484,11 +740,65 @@
     );
   }
 
+  /**
+   * For each footprint that is not a body, the body it stands on: the one it lies in most, the
+   * smaller on a tie, or the one within the attach distance of its edge.
+   * @returns {Map<string, any>} part key to body
+   */
+  function ownersOf(bodies, items) {
+    const owner = new Map();
+    items
+      .filter((item) => !bodies.some((body) => body.key === item.key))
+      .forEach((part) => {
+        let best = null;
+        let score = 0;
+        bodies.forEach((body) => {
+          const share = Math.max(interiorShare(part, body), shareInside(part, body) * 0.9);
+          // On a tie the smaller body is the one the part stands on.
+          if (share > score || (share === score && best && body.area < best.area)) {
+            score = share;
+            best = body;
+          }
+        });
+        if (!best || score < 0.3) {
+          const near = part.ring.slice(0, -1);
+          const closest = bodies
+            .map((body) => ({ body, gap: Math.min(...near.map((p) => distanceToRing(body.ring, p))) }))
+            .sort((a, b) => a.gap - b.gap)[0];
+          if (closest && closest.gap <= CONFIG.attachMeters) best = closest.body;
+        }
+        if (best) owner.set(part.key, best);
+      });
+    return owner;
+  }
+
+  /**
+   * A low base with towers or other bodies standing on it is one building. Clicking the base or
+   * any of the pieces on it gives the base and everything on it that is mapped by default.
+   * @returns {{ primary: any, tiers: any[] } | null}
+   */
+  function baseFamily(footprint, candidates) {
+    const bodies = candidates.filter((c) => CONFIG.baseCodes.includes(c.code));
+    if (!bodies.length) return null;
+    const rest = candidates.filter((c) => !bodies.some((body) => body.key === c.key));
+    const owner = ownersOf(bodies, rest);
+    const base = bodies.find((body) => body.key === footprint.key) || owner.get(footprint.key);
+    if (!base || !isBase(base, candidates)) return null;
+    const tiers = rest.filter((c) => owner.get(c.key) && owner.get(c.key).key === base.key && partUse(c.code) === 'default');
+    return tiers.length ? { primary: base, tiers } : null;
+  }
+
   function choosePrimary(pool, all) {
-    return pool.find((c) => !isBase(c, all)) || pool[0];
+    const picked = pool.find((c) => !isBase(c, all)) || pool[0];
+    const family = CONFIG.skipBases && picked ? baseFamily(picked, all) : null;
+    return family ? family.primary : picked;
   }
 
   function overlappingParts(primary, candidates) {
+    if (CONFIG.skipBases) {
+      const family = baseFamily(primary, candidates);
+      if (family && family.primary.key === primary.key) return family.tiers;
+    }
     if (CONFIG.skipBases && isBase(primary, candidates)) return [];
     return candidates.filter(
       (c) =>
@@ -772,7 +1082,8 @@
       let way = g.entity(existing.id);
       const tags = { ...way.tags };
       if (height && !tags.height && !skipHeight) tags.height = height;
-      g = g.replace(way.update({ nodes: nodeIds.concat(nodeIds[0]), tags }));
+      const fill = candidate.fill ? fillMissing(tags, candidate.fill).tags : tags;
+      g = g.replace(way.update({ nodes: nodeIds.concat(nodeIds[0]), tags: fill }));
       if (!shared) snapper.insertActions().forEach((action) => (g = action(g)));
       oldNodes.forEach((node) => {
         if (nodeIds.includes(node.id)) return;
@@ -903,12 +1214,13 @@
   }
 
   /** Tags for a footprint that becomes the building outline, never a part. */
-  function outlineTags(props) {
+  function outlineTags(props, fill) {
     const typed = CONFIG.typeTags[typeCode(props)];
     const tags = { ...(typed && typed.building ? typed : CONFIG.baseTags) };
     const height = heightValue(props);
     if (height) tags.height = height;
-    return tags;
+    if (CONFIG.sourceTag) tags.source = CONFIG.sourceTag;
+    return { ...tags, ...(fill || {}) };
   }
 
   function insideRing(candidate, ring) {
@@ -1025,9 +1337,9 @@
     }
     const ground =
       !hasPartsInside(ctx, outline, ring) && Number.isFinite(outlineHeight)
-        ? { 'building:part': 'yes', height: String(outline.tags.height) }
+        ? withSource({ 'building:part': 'yes', height: String(outline.tags.height) })
         : !hasPartsInside(ctx, outline, ring)
-          ? { 'building:part': 'yes' }
+          ? withSource({ 'building:part': 'yes' })
           : null;
     const top = Math.max(...items.map(heightOf));
     const result = addPartsTo(ctx, outline.id, items, tagsFor, ground, top);
@@ -1058,6 +1370,8 @@
     }
     const tiers = tiersOverride || overlappingParts(primary, candidates);
     const tallest = Math.max(...[primary, ...tiers].map(heightOf));
+    const fill = addressTags(addressFor([primary, ...tiers]));
+    if (CONFIG.sourceTag) fill.source = CONFIG.sourceTag;
     if (plan.kind === 'container') {
       addToContainer(ctx, plan, primary, tiers, candidates);
       return;
@@ -1070,7 +1384,7 @@
       // reuse their nodes, and they are deleted after it, so no node it uses is removed.
       const iD = (ctx && ctx.lib) || window.iD;
       const old = replace || single ? partsInside(ctx, plan.outline) : [];
-      const action = replaceGeometryAction(ctx, plan.outline, primary, false, null, old.map((part) => part.id));
+      const action = replaceGeometryAction(ctx, plan.outline, { ...primary, fill }, false, null, old.map((part) => part.id));
       if (!action) {
         toast('Footprint has too few points.');
         return;
@@ -1083,7 +1397,7 @@
       );
       outlineId = plan.outline.id;
     } else {
-      const built = newBuildingActions(ctx, primary, outlineTags(primary.props));
+      const built = newBuildingActions(ctx, primary, outlineTags(primary.props, fill));
       if (!built) {
         toast('Footprint has too few points.');
         return;
@@ -1327,10 +1641,35 @@
     toast(`Building added with ${result.described.length} part(s): ${result.described.join('; ')}`);
   }
 
+  /** Alt+Shift+click: the building already mapped here gets the address and name, and keeps its shape. */
+  function tagsOnlyAt(ctx, loc, primary, candidates) {
+    const found = findExistingBuilding(ctx, representativePoints(primary, loc));
+    if (!found) {
+      toast('No building is mapped here yet.');
+      return;
+    }
+    const wanted = addressTags(addressFor([primary, ...overlappingParts(primary, candidates)]));
+    if (!Object.keys(wanted).length) {
+      toast('The cadastre has no address for this footprint.');
+      return;
+    }
+    let result;
+    ctx.batch(() => {
+      result = applyTagsOnly(ctx, found.way.id, CONFIG.sourceTag ? { ...wanted, source: CONFIG.sourceTag } : wanted);
+    });
+    if (result.set.length) addChangesetSource(ctx);
+    ctx.select([found.way.id]);
+    toast(tagsOnlyText(result));
+  }
+
   async function onClick(event) {
     const ctx = getContext();
     if (!ctx || !shouldHandle(ctx, event)) return;
     swallow(event);
+    if (compose.open) {
+      composeToggleAt(ctx, event);
+      return;
+    }
     if (busy) return;
     hidePreview();
 
@@ -1345,14 +1684,21 @@
 
     busy = true;
     try {
-      const candidates = await fetchCandidates(loc, CONFIG.maxRadiusMeters);
+      const candidates = await fetchCandidatesWide(loc);
       const nearby = candidates.filter((c) => c.distance <= radius + 0.05);
       if (!nearby.length) {
         toast('No building footprint near this point.');
         return;
       }
       const primary = choosePrimary(nearby, candidates);
+      await fetchAddresses(candidates);
+      if (event.shiftKey) {
+        tagsOnlyAt(ctx, loc, primary, candidates);
+        return;
+      }
+      const before = ctx.graph();
       ctx.batch(() => addFootprint(ctx, loc, primary, candidates, Boolean(event[CONFIG.forceNewKey])));
+      if (ctx.graph() !== before) addChangesetSource(ctx);
     } catch (err) {
       console.error('[building-picker]', err);
       toast(`Request failed: ${err.message}`);
@@ -1382,12 +1728,28 @@
     label: null,
   };
 
+  /**
+   * The copy cursor while the modifier is held. A constructed stylesheet is not an inline
+   * style element, so a page policy that drops those does not drop this one.
+   */
+  function addCursorRule() {
+    const rule = 'html.building-picker-armed, html.building-picker-armed * { cursor: copy !important; }';
+    try {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(rule);
+      document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+      return;
+    } catch (error) {
+      console.warn('[building-picker] constructed stylesheet unavailable', error);
+    }
+    const style = document.createElement('style');
+    style.textContent = rule;
+    document.head.appendChild(style);
+  }
+
   function ensurePreviewElements() {
     if (hover.svg) return;
-    const style = document.createElement('style');
-    style.textContent =
-      'html.building-picker-armed, html.building-picker-armed * { cursor: copy !important; }';
-    document.head.appendChild(style);
+    addCursorRule();
     hover.svg = document.createElementNS(SVG_NS, 'svg');
     hover.svg.id = 'building-picker-preview';
     hover.svg.style.cssText =
@@ -1495,7 +1857,9 @@
     const loc = ctx.projection.invert([x, y]);
     try {
       if (!hover.cache || distanceMeters(hover.cache.loc, loc) > 3) {
-        const list = await fetchCandidates(loc, CONFIG.maxRadiusMeters);
+        const list = await fetchCandidatesWide(loc);
+        if (sequence !== hover.sequence) return;
+        await fetchAddresses(list);
         if (sequence !== hover.sequence) return;
         hover.cache = { loc, list };
       }
@@ -1513,7 +1877,11 @@
       const primary = choosePrimary(nearby, candidates);
       const parts = overlappingParts(primary, candidates);
       const target = { loc, primary, candidates, parts };
-      target.text = `${describe(primary)}\n${previewAction(ctx, target)}`;
+      const record = addressFor([primary, ...parts]);
+      const where = record ? [record.street, record.number].filter(Boolean).join(', ') : '';
+      const floors = record && record.levels ? `${record.levels} floor${record.levels === 1 ? '' : 's'}` : '';
+      const extra = [where, record && record.name, floors].filter(Boolean).join(' · ');
+      target.text = `${describe(primary)}${extra ? `\n${extra}` : ''}\n${previewAction(ctx, target)}`;
       hover.target = target;
       if (!hover.frame) hover.frame = requestAnimationFrame(drawPreview);
     } catch (err) {
@@ -1540,9 +1908,8 @@
     if (!ctx) return;
     hover.x = event.clientX;
     hover.y = event.clientY;
-    if (menuState) return;
     hover.inMap = overMap(ctx, event.target);
-    if (event[CONFIG.modifierKey] && hover.inMap && !busy) {
+    if (event[CONFIG.modifierKey] && hover.inMap && !busy && !compose.open) {
       ensurePreviewElements();
       schedulePreview();
     } else {
@@ -1560,101 +1927,6 @@
     } else if (event.type === 'keyup') {
       hidePreview();
     }
-  }
-
-  // Alt + right click. The footprints under the cursor are listed in the editor's own
-  // context menu, so each one can be added alone. Hovering an item outlines it on the map.
-
-  const MENU_PREFIX = 'building-picker-';
-  const MENU_MAX_ITEMS = 12;
-  let menuState = null;
-
-  const MENU_ICONS = {
-    default: ['maki-building'],
-    set: ['roentgen-building_container', 'maki-building'],
-    plain: ['maki-building-alt1', 'maki-building'],
-    part: ['fas-puzzle-piece', 'fas-cube', 'maki-building-alt1'],
-    single: ['maki-square-stroked', 'maki-building'],
-    joined: ['temaki-row_houses', 'maki-building'],
-    two: ['iD-operation-split', 'rapid-operation-split', 'maki-building'],
-    replace: ['iD-operation-reverse', 'rapid-operation-reverse', 'maki-building'],
-  };
-
-  /** Each menu entry gets the editor's own icon for its kind, with the plus sign as a last resort. */
-  function setMenuIcons(kinds) {
-    const old = document.getElementById('building-picker-icons');
-    if (old) old.remove();
-    const svg = document.createElementNS(SVG_NS, 'svg');
-    svg.id = 'building-picker-icons';
-    svg.setAttribute('width', '0');
-    svg.setAttribute('height', '0');
-    svg.style.cssText = 'position:absolute;width:0;height:0;overflow:hidden;';
-    kinds.forEach((kind, i) => {
-      const target = (MENU_ICONS[kind] || []).find((id) => document.getElementById(id));
-      ['iD-operation-', 'rapid-operation-'].forEach((prefix) => {
-        const symbol = document.createElementNS(SVG_NS, 'symbol');
-        symbol.id = `${prefix}${MENU_PREFIX}${i}`;
-        symbol.setAttribute('viewBox', '0 0 20 20');
-        if (target) {
-          const use = document.createElementNS(SVG_NS, 'use');
-          use.setAttribute('href', `#${target}`);
-          use.setAttribute('width', '20');
-          use.setAttribute('height', '20');
-          symbol.appendChild(use);
-        } else {
-          const path = document.createElementNS(SVG_NS, 'path');
-          path.setAttribute('d', 'M9 4h2v5h5v2h-5v5H9v-5H4V9h5z');
-          path.setAttribute('fill', 'currentColor');
-          symbol.appendChild(path);
-        }
-        svg.appendChild(symbol);
-      });
-    });
-    document.body.appendChild(svg);
-  }
-
-  /**
-   * Menu entry title. iD renders it by calling it on a selection, Rapid reads it as a
-   * string, so it is a function that also behaves as its own text.
-   */
-  function menuTitle(label) {
-    const title = (selection) => {
-      if (selection && typeof selection.text === 'function') selection.text(label);
-      return label;
-    };
-    title.toString = () => label;
-    Object.defineProperty(title, 'length', { value: label.length });
-    return title;
-  }
-
-  function menuOperation(index, title, tooltip, run) {
-    const operation = () => run();
-    operation.id = `${MENU_PREFIX}${index}`;
-    operation.title = menuTitle(title);
-    operation.keys = [];
-    operation.tooltip = () => tooltip;
-    operation.annotation = () => title;
-    operation.disabled = () => false;
-    operation.available = () => true;
-    return operation;
-  }
-
-  function closeChoiceMenu() {
-    if (!menuState) return;
-    const state = menuState;
-    menuState = null;
-    document.removeEventListener('pointerdown', state.onOutside, true);
-    document.removeEventListener('keydown', state.onEscape, true);
-    hidePreviewShapes();
-    const ctx = getContext();
-    if (ctx) ctx.closeMenu();
-  }
-
-  function outlineOnMap(shapes, text) {
-    ensurePreviewElements();
-    hover.target = { ...shapes, text: '' };
-    cancelAnimationFrame(hover.frame);
-    drawPreview();
   }
 
   /**
@@ -1676,546 +1948,990 @@
       .sort((a, b) => heightOf(a) - heightOf(b));
   }
 
-  function planText(ctx, loc, candidate) {
-    const plan = classify(ctx, loc, candidate, false);
-    if (plan.kind === 'container') return 'Added as a part of the building here.';
-    if (plan.kind === 'update') return 'Updates the outline of the building here.';
-    if (plan.inside) return 'Creates a new building. The smaller building inside it stays as it is.';
-    return 'Creates a new building.';
-  }
+  // Compose panel. Alt+right click opens it: the footprints grouped by base, what to merge,
+  // what to leave out, and what happens to a building already mapped there. The plan is
+  // computed from data only. The map overlay, the summary and the edit all read that plan.
 
-  /** Pairs of neighbouring footprints that can be one building with a part for each. */
-  function joinedEntries(ctx, loc, nearby, candidates) {
-    const lowest = nearby.filter(
-      (item) => !nearby.some((other) => stackAbove(other, candidates).some((above) => above.key === item.key)),
-    );
-    const entries = [];
-    for (let i = 0; i < lowest.length; i++) {
-      for (let j = i + 1; j < lowest.length && entries.length < 4; j++) {
-        const [first, second] = [lowest[i], lowest[j]];
-        const ring = ringUnion(first.ring, second.ring);
-        if (!ring || classify(ctx, loc, first, false).kind !== 'create' || classify(ctx, loc, second, false).kind !== 'create') continue;
-        const heights = [first, second].map((item) => heightValue(item.props) || 'n/a');
-        entries.push({
-          shapes: { primary: { ring }, parts: [first, second] },
-          text: '',
-          variant: {
-            title: `${heights.join(' + ')} m · ${first.code} + ${second.code} (joined)`,
-            tooltip: `${describe(first)} and ${describe(second)}. One building around both, with a part for each footprint and for what stands on it.`,
-            icon: 'joined',
-            run: () => addAsGroup(ctx, [first, second], candidates),
-          },
-        });
-      }
-    }
-    return entries;
-  }
-
-  async function onContextMenu(event) {
-    const ctx = getContext();
-    if (!ctx || !isChoiceGesture(ctx, event)) return;
-    swallow(event);
-    if (busy) return;
-    hidePreview();
-    closeChoiceMenu();
-
-    const rect = mapNodeOf(ctx).getBoundingClientRect();
-    const x = event.clientX - rect.left;
-    const y = event.clientY - rect.top;
-    const loc = ctx.projection.invert([x, y]);
-    const radius = Math.min(
-      Math.max(CONFIG.searchRadiusPx * metersPerPixel(ctx, x, y), 0.5),
-      CONFIG.maxRadiusMeters,
-    );
-
-    busy = true;
-    try {
-      const candidates = await fetchCandidates(loc, CONFIG.maxRadiusMeters);
-      const nearby = candidates.filter((c) => c.distance <= radius + 0.05);
-      if (!nearby.length) {
-        toast('No building footprint near this point.');
-        return;
-      }
-      const primary = choosePrimary(nearby, candidates);
-      const everything = { primary, parts: overlappingParts(primary, candidates) };
-      const ordered = [...nearby]
-        .sort((a, b) => (Math.abs(heightOf(a) - heightOf(b)) > 0.05 ? heightOf(a) - heightOf(b) : b.area - a.area))
-        .slice(0, MENU_MAX_ITEMS);
-      const finish = (fn) => () => {
-        closeChoiceMenu();
-        ctx.batch(fn);
-      };
-      const entries = [
-        {
-          shapes: everything,
-          text: describe(primary),
-          operation: menuOperation(
-            0,
-            'Default',
-            `${describe(primary)} and the parts on it. Same as Alt+click.`,
-            finish(() => addFootprint(ctx, loc, primary, candidates, false)),
-          ),
-        },
-        ...ordered.flatMap((candidate) => {
-          const height = heightValue(candidate.props);
-          const above = stackAbove(candidate, candidates);
-          const base = `${height ? `${height} m` : 'n/a'} · ${candidate.code}${above.length ? ` + ${above.length}` : ''}`;
-          const list = above.length ? ` With ${above.map(describe).join('; ')} on it.` : '';
-          const facts = `${describe(candidate)}, ${Math.round(candidate.area)} m².${list}`;
-          const plan = classify(ctx, loc, candidate, false);
-          const shapes = { primary: candidate, parts: above };
-          const text = above.length ? `${describe(candidate)} + ${above.length}` : describe(candidate);
-          const existingRing = plan.outline ? ctx.graph().childNodes(plan.outline).map((node) => node.loc) : null;
-          const variants = [
-            {
-              title: plan.kind === 'container' ? `${base} (part)` : base,
-              tooltip: `${facts} ${planText(ctx, loc, candidate)}`,
-              icon: plan.kind === 'container' ? 'part' : above.length ? 'set' : 'plain',
-              shapes: plan.kind === 'container' && existingRing ? { ...shapes, keep: existingRing } : shapes,
-              run: () => addFootprint(ctx, loc, candidate, candidates, false, above),
-            },
-          ];
-          const sameAsDefault =
-            candidate.key === primary.key &&
-            plan.kind !== 'container' &&
-            plan.kind !== 'conflict' &&
-            above.length === overlappingParts(primary, candidates).length;
-          if (sameAsDefault) variants.pop();
-          const rest = above.length === 1 && plan.kind === 'create' ? ringDifference(candidate.ring, above[0].ring) : null;
-          if (rest) {
-            variants.push({
-              title: `${heightValue(candidate.props) || 'n/a'} + ${heightValue(above[0].props) || 'n/a'} m · ${candidate.code} (2 buildings)`,
-              tooltip: `${facts} Two buildings side by side, one for the footprint and one for the part on its edge, without parts.`,
-              icon: 'two',
-              shapes: { primary: { ring: rest }, parts: above },
-              run: () => addAsTwoBuildings(ctx, candidate, above[0]),
-            });
-          }
-          if (above.length) {
-            const tallest = Math.max(heightOf(candidate), ...above.map(heightOf));
-            variants.push({
-              title: `${Math.round(tallest * 10) / 10} m · ${candidate.code} (single)`,
-              tooltip: `${facts} One building without parts, as tall as the tallest of them.`,
-              icon: 'single',
-              shapes: { primary: candidate, parts: [], replaced: plan.outline && plan.kind !== 'update' ? existingRing : null },
-              run: () => addFootprint(ctx, loc, candidate, candidates, false, above, false, true),
-            });
-          }
-          const oldParts = plan.outline ? partsInside(ctx, plan.outline).length : 0;
-          if (plan.kind === 'container' || plan.kind === 'conflict' || (plan.kind === 'update' && oldParts)) {
-            variants.push({
-              title: `${base} (replace)`,
-              tooltip:
-                `${facts} Replaces the building here with this footprint: its outline takes the new shape` +
-                `${oldParts ? ` and its ${oldParts} part(s) are removed` : ''}.`,
-              icon: 'replace',
-              shapes: { ...shapes, replaced: existingRing },
-              run: () => addFootprint(ctx, loc, candidate, candidates, false, above, true),
-            });
-          }
-          return variants.map((variant) => ({
-            shapes: variant.shapes || shapes,
-            text,
-            variant,
-          }));
-        }),
-        ...joinedEntries(ctx, loc, nearby, candidates),
-      ];
-
-      entries.forEach((entry, i) => {
-        if (entry.variant) {
-          entry.operation = menuOperation(i, entry.variant.title, entry.variant.tooltip, finish(entry.variant.run));
-        }
-      });
-      setMenuIcons(entries.map((entry) => (entry.variant ? entry.variant.icon : 'default')));
-      menuState = {
-        onOutside: (e) => {
-          if (!(e.target instanceof Element) || !e.target.closest('.edit-menu')) closeChoiceMenu();
-        },
-        onEscape: (e) => {
-          if (e.key === 'Escape') closeChoiceMenu();
-        },
-      };
-      document.addEventListener('pointerdown', menuState.onOutside, true);
-      document.addEventListener('keydown', menuState.onEscape, true);
-      ctx.showMenu([x, y], loc, entries.map((entry) => entry.operation));
-      entries.forEach((entry) => {
-        const item = document.querySelector(`.edit-menu-item-${entry.operation.id}`);
-        if (!item) return;
-        item.addEventListener('mouseenter', () => outlineOnMap(entry.shapes, entry.text));
-        item.addEventListener('mouseleave', () => hidePreviewShapes());
-      });
-    } catch (err) {
-      console.error('[building-picker]', err);
-      toast(`Request failed: ${err.message}`);
-    } finally {
-      busy = false;
-      hover.cache = null;
-    }
-  }
-
-  // Pick mode: a panel to choose which footprints go and how they are mapped, with the
-  // final result previewed on the map before anything is applied.
-
-  const STRUCTURES = [
-    ['parts', 'One building with parts'],
-    ['single', 'One building, no parts'],
-    ['separate', 'Separate buildings'],
-  ];
-
-  const picker = {
-    on: false,
+  const compose = {
+    open: false,
     loc: null,
-    candidates: [],
+    click: null,
     items: [],
-    checked: new Set(),
-    structure: 'parts',
-    replace: true,
+    primaryKey: null,
+    promoted: new Set(),
+    split: new Set(),
+    bases: [],
+    mode: new Map(),
+    include: new Set(),
+    flat: false,
+    unionBases: true,
+    unionHeight: null,
+    groups: [],
+    groupOn: new Map(),
+    groupHeight: new Map(),
+    existingAction: null,
+    removeParts: false,
+    fields: { ...CONFIG.addressFields },
+    plan: null,
     focus: null,
-    layout: null,
-    button: null,
     panel: null,
     svg: null,
     frame: 0,
-    down: null,
-    armed: false,
-    busy: false,
+    checked: false,
   };
 
-  function pickerInPanel(event) {
-    return event.target instanceof Element && Boolean(event.target.closest('#building-picker-panel, #building-picker-toggle'));
+  function partUse(code) {
+    if (CONFIG.neverCodes.includes(code)) return 'never';
+    if (CONFIG.optionalCodes.includes(code)) return 'optional';
+    return 'default';
   }
 
-  function pickerSelected() {
-    return picker.items.filter((item) => picker.checked.has(item.key));
+  function round1(value) {
+    return Math.round(value * 10) / 10;
   }
 
-  /** The selected footprints that nothing selected stands below. */
-  function pickerLowest(selected) {
-    return selected.filter(
-      (item) => !selected.some((other) => other.key !== item.key && stackAbove(other, selected).some((above) => above.key === item.key)),
-    );
+  function closedRing(ring) {
+    const first = ring[0];
+    const last = ring[ring.length - 1];
+    return first[0] === last[0] && first[1] === last[1] ? ring : [...ring, first];
   }
 
-  /** What would be mapped for the current choices: shapes to draw and what to apply. */
-  function pickerLayout(ctx) {
-    const selected = pickerSelected();
-    const result = { selected, shapes: [], notes: [], ok: false, summary: '', existing: null, removable: 0, lowest: [] };
-    if (!selected.length) {
-      result.notes.push('Select at least one footprint.');
-      return result;
-    }
-    const lowest = pickerLowest(selected);
-    result.lowest = lowest;
-    const unionOf = (items) => {
-      let ring = items[0].ring;
-      for (const item of items.slice(1)) ring = ring && ringUnion(ring, item.ring);
-      return ring;
+  /** A footprint that exists only in the plan, such as a merged body or a merged roof piece. */
+  function virtualItem(key, ring, height, code) {
+    const closed = closedRing(ring);
+    return {
+      key,
+      ring: closed,
+      props: { [CONFIG.heightProperty]: height, [CONFIG.typeProperty]: code },
+      bounds: ringBounds(closed),
+      area: ringArea(closed),
+      code,
+      virtual: true,
     };
-    const tallest = Math.max(...selected.map(heightOf));
-    const tag = (item) => {
-      const height = heightValue(item.props);
-      const support = supportOf(item, selected);
-      return `${height ? `${height} m` : 'n/a'}${support && heightOf(support) >= 0.5 ? ` from ${roundedHeight(support)}` : ''}`;
-    };
-
-    const plain = (item) => `${heightValue(item.props) || 'n/a'} m`;
-    if (lowest.length === 1) {
-      const plan = classify(ctx, picker.loc, lowest[0], false);
-      if (plan.outline) {
-        result.existing = { kind: plan.kind, ring: ctx.graph().childNodes(plan.outline).map((node) => node.loc) };
-        result.removable = partsInside(ctx, plan.outline).length;
-      }
-    }
-
-    if (picker.structure === 'separate') {
-      let count = 0;
-      for (const base of lowest) {
-        const tiers = stackAbove(base, selected);
-        if (tiers.length > 1) {
-          result.notes.push('More than one part on a footprint: choose "with parts" or "no parts".');
-          return result;
-        }
-        if (tiers.length === 1) {
-          const rest = ringDifference(base.ring, tiers[0].ring);
-          if (!rest) {
-            result.notes.push('The part is not against the edge, so it cannot be a separate building.');
-            return result;
-          }
-          result.shapes.push({ role: 'building', ring: rest, label: plain(base) }, { role: 'building', ring: tiers[0].ring, label: plain(tiers[0]) });
-          count += 2;
-        } else {
-          result.shapes.push({ role: 'building', ring: base.ring, label: plain(base) });
-          count += 1;
-        }
-      }
-      result.summary = `${count} building${count === 1 ? '' : 's'}`;
-      result.ok = true;
-      return result;
-    }
-
-    const outline = lowest.length === 1 ? lowest[0].ring : unionOf(lowest);
-    if (!outline) {
-      result.notes.push('The footprints do not share a wall, so they cannot have one outline.');
-      return result;
-    }
-    result.shapes.push({ role: 'outline', ring: outline, label: `${Math.round(tallest * 10) / 10} m` });
-    if (picker.structure === 'parts' && selected.length > 1) {
-      selected.forEach((item) => result.shapes.push({ role: 'part', ring: item.ring, label: tag(item) }));
-      result.summary = `1 building, ${selected.length} parts`;
-    } else {
-      result.summary = '1 building';
-    }
-    result.ok = true;
-    return result;
   }
 
-  function pickerApply(given) {
-    const ctx = given || getContext();
-    if (!ctx || !picker.layout || !picker.layout.ok) return;
-    const { selected, lowest, existing } = picker.layout;
-    const replace = Boolean(existing) && picker.replace;
-    const candidates = picker.candidates;
-    ctx.batch(() => {
-      if (picker.structure === 'separate') {
-        lowest.forEach((base) => {
-          const tiers = stackAbove(base, selected);
-          if (tiers.length === 1) addAsTwoBuildings(ctx, base, tiers[0]);
-          else addFootprint(ctx, picker.loc, base, candidates, false, [], replace);
-        });
-        return;
-      }
-      const flat = picker.structure === 'single';
-      if (lowest.length === 1) {
-        const tiers = selected.filter((item) => item.key !== lowest[0].key);
-        addFootprint(ctx, picker.loc, lowest[0], candidates, false, tiers, replace, flat);
-      } else {
-        addAsGroup(ctx, lowest, selected, flat);
+  /** One ring around footprints that share walls, in whatever order they touch. */
+  function unionAll(items) {
+    if (!items.length) return null;
+    let ring = items[0].ring;
+    const rest = items.slice(1);
+    while (rest.length) {
+      const index = rest.findIndex((item) => ringUnion(ring, item.ring));
+      if (index < 0) return null;
+      ring = ringUnion(ring, rest[index].ring);
+      rest.splice(index, 1);
+    }
+    return ring;
+  }
+
+  /** The house number in the cadastre code: the last digits, when they are not all zero. */
+  function houseNumberOf(item) {
+    const record = addressOf(item);
+    if (record) return record.number;
+    const code = String(item.props.CLNP || '').trim();
+    if (!/^\d{11}$/.test(code)) return null;
+    const number = String(Number(code.slice(6)));
+    return number === '0' ? null : number;
+  }
+
+  function composeInit(loc, candidates, nearby) {
+    const usable = (item) => partUse(item.code) !== 'never';
+    const pool = nearby.filter(usable);
+    candidates.filter(usable).forEach((item) => {
+      if (!pool.some((known) => known.key === item.key) && nearby.some((n) => boundsOverlap(n.bounds, item.bounds))) {
+        pool.push(item);
       }
     });
-    pickerClearSet();
+    compose.loc = loc;
+    compose.items = pool.slice(0, 40);
+    compose.primaryKey = choosePrimary(nearby, candidates).key;
+    compose.promoted = new Set();
+    compose.split = new Set();
+    compose.mode = new Map();
+    compose.include = new Set();
+    compose.groupOn = new Map();
+    compose.groupHeight = new Map();
+    compose.flat = false;
+    compose.unionBases = true;
+    compose.unionHeight = null;
+    compose.existingAction = null;
+    compose.removeParts = false;
+    compose.fields = { ...CONFIG.addressFields };
+    compose.focus = null;
+    compose.plan = null;
+    composeLayout(true);
   }
 
-  function pickerClearSet() {
-    picker.items = [];
-    picker.checked = new Set();
-    picker.layout = null;
-    picker.focus = null;
-    pickerRender();
-    pickerDrawOnce();
-  }
-
-  async function pickerLoad(ctx, x, y) {
-    if (picker.busy) return;
-    picker.busy = true;
-    try {
-      const loc = ctx.projection.invert([x, y]);
-      const radius = Math.min(Math.max(CONFIG.searchRadiusPx * metersPerPixel(ctx, x, y), 0.5), CONFIG.maxRadiusMeters);
-      const candidates = await fetchCandidates(loc, CONFIG.maxRadiusMeters);
-      const nearby = candidates.filter((c) => c.distance <= radius + 0.05);
-      if (!nearby.length) {
-        toast('No building footprint near this point.');
-        return;
-      }
-      const primary = choosePrimary(nearby, candidates);
-      const preset = [primary, ...overlappingParts(primary, candidates)];
-      const related = candidates.filter((c) => nearby.some((n) => boundsOverlap(n.bounds, c.bounds)));
-      const items = [...preset];
-      related.forEach((item) => {
-        if (!items.some((known) => known.key === item.key)) items.push(item);
-      });
-      picker.items = items
-        .slice(0, 14)
-        .sort((a, b) => (Math.abs(heightOf(a) - heightOf(b)) > 0.05 ? heightOf(a) - heightOf(b) : b.area - a.area));
-      picker.checked = new Set(preset.map((item) => item.key));
-      picker.loc = loc;
-      picker.candidates = candidates;
-      picker.structure = 'parts';
-      picker.replace = true;
-      pickerRefresh();
-    } catch (err) {
-      console.error('[building-picker]', err);
-      toast(`Request failed: ${err.message}`);
-    } finally {
-      picker.busy = false;
+  /**
+   * Works out which footprints are bases, which base each other footprint stands on, and
+   * which roof pieces touch across the divide between bases. A part can be promoted to a
+   * base on purpose, for a footprint the service draws as the whole lot or yard.
+   */
+  function composeLayout(fresh) {
+    const items = compose.items;
+    const isBody = (item) => CONFIG.baseCodes.includes(item.code) || compose.promoted.has(item.key);
+    let bases = items.filter(isBody);
+    if (!bases.length) {
+      bases = items.filter(
+        (item) => !items.some((other) => other.key !== item.key && stackAbove(other, items).some((above) => above.key === item.key)),
+      );
     }
+    const owner = new Map([...ownersOf(bases, items)].map(([key, base]) => [key, base.key]));
+    const sorted = (list) =>
+      list.slice().sort((a, b) => (Math.abs(heightOf(a) - heightOf(b)) > 0.05 ? heightOf(a) - heightOf(b) : b.area - a.area));
+    compose.bases = bases.map((base) => ({
+      item: base,
+      promoted: compose.promoted.has(base.key),
+      parts: sorted(items.filter((item) => owner.get(item.key) === base.key)),
+    }));
+
+    if (fresh) {
+      const root =
+        compose.bases.find((entry) => entry.item.key === compose.primaryKey) ||
+        compose.bases.find((entry) => entry.parts.some((part) => part.key === compose.primaryKey)) ||
+        compose.bases[0];
+      compose.mode = new Map(compose.bases.map((entry) => [entry.item.key, entry === root ? 'in' : 'ignore']));
+      compose.include = new Set();
+      compose.bases.forEach((entry) =>
+        entry.parts.forEach((part) => {
+          if (partUse(part.code) === 'default') compose.include.add(part.key);
+        }),
+      );
+    }
+
+    // Roof pieces of different bases that touch across the divide between the bases.
+    const parent = new Map();
+    const find = (key) => (parent.get(key) === key ? key : (parent.set(key, find(parent.get(key))), parent.get(key)));
+    const all = compose.bases.flatMap((entry) => entry.parts.map((part) => ({ part, base: entry.item.key })));
+    all.forEach(({ part }) => parent.set(part.key, part.key));
+    for (let i = 0; i < all.length; i++) {
+      for (let j = i + 1; j < all.length; j++) {
+        if (all[i].base === all[j].base || !boundsOverlap(all[i].part.bounds, all[j].part.bounds)) continue;
+        if (ringUnion(all[i].part.ring, all[j].part.ring)) parent.set(find(all[i].part.key), find(all[j].part.key));
+      }
+    }
+    const byRoot = new Map();
+    all.forEach(({ part }) => {
+      const key = find(part.key);
+      byRoot.set(key, [...(byRoot.get(key) || []), part]);
+    });
+    compose.groups = [];
+    byRoot.forEach((members) => {
+      if (members.length < 2) return;
+      const ring = unionAll(members);
+      if (!ring) return;
+      const heights = [...new Set(members.map(roundedHeight))].sort((a, b) => a - b);
+      compose.groups.push({ id: `g${compose.groups.length}`, keys: members.map((m) => m.key), heights, ring: closedRing(ring), members });
+    });
   }
 
-  function pickerRefresh() {
+  /** Turns a part into a building of its own, or back into a part. */
+  function composeTogglePromoted(key) {
+    const before = new Map(compose.bases.flatMap((entry) => entry.parts.map((part) => [part.key, entry.item.key])));
+    if (compose.promoted.has(key)) {
+      compose.promoted.delete(key);
+      compose.mode.delete(key);
+      composeLayout(false);
+      if (compose.items.find((item) => item.key === key) && !compose.include.has(key) && partUse(compose.items.find((item) => item.key === key).code) === 'default') {
+        compose.include.add(key);
+      }
+    } else {
+      compose.promoted.add(key);
+      compose.mode.set(key, 'in');
+      // The footprint it stood on was the lot or yard, so it leaves the building.
+      const yard = before.get(key);
+      if (yard && compose.mode.get(yard) === 'in') compose.mode.set(yard, 'ignore');
+      composeLayout(false);
+      compose.include.delete(key);
+      compose.bases.forEach((entry) =>
+        entry.parts.forEach((part) => {
+          if (partUse(part.code) === 'default' && !compose.include.has(part.key) && !before.has(part.key)) compose.include.add(part.key);
+        }),
+      );
+    }
+    compose.bases.forEach((entry) => {
+      if (!compose.mode.has(entry.item.key)) compose.mode.set(entry.item.key, 'ignore');
+    });
+  }
+
+  function composeUnionHeight(baseItems) {
+    const options = [...new Set(baseItems.map(roundedHeight))].sort((a, b) => a - b);
+    if (options.includes(compose.unionHeight)) return { options, value: compose.unionHeight };
+    const largest = baseItems.slice().sort((a, b) => b.area - a.area)[0];
+    return { options, value: roundedHeight(largest) };
+  }
+
+  /** The building for one set of bases: outline, parts and what to do with a building already there. */
+  function composeBuilding(ctx, entry, plan) {
+    const s = compose;
+    const baseItems = entry.bases.map((base) => base.item);
+    const outlineRing = baseItems.length === 1 ? baseItems[0].ring : unionAll(baseItems);
+    if (!outlineRing) {
+      plan.notes.push('The bases in this building do not share a wall. Set one of them to a separate building.');
+      return null;
+    }
+    const merged = baseItems.length > 1 && s.unionBases;
+    const uppers = [];
+    entry.bases.forEach((base) =>
+      base.parts.forEach((part) => {
+        if (s.include.has(part.key)) uppers.push(part);
+        else plan.ignored.push(part);
+      }),
+    );
+
+    let ground = null;
+    const baseParts = [];
+    if (merged) {
+      const { value } = composeUnionHeight(baseItems);
+      const tallest = baseItems.slice().sort((a, b) => b.area - a.area)[0];
+      ground = virtualItem('body', outlineRing, value, tallest.code);
+    } else if (baseItems.length === 1) {
+      ground = baseItems[0];
+    } else {
+      baseParts.push(...baseItems);
+    }
+
+    let upperItems = uppers.slice();
+    if (entry.main) {
+      plan.unionInfo = {
+        shown: baseItems.length > 1,
+        feasible: true,
+        height: baseItems.length > 1 ? composeUnionHeight(baseItems) : null,
+      };
+      plan.groupInfo = new Map();
+    }
+    s.groups.forEach((group) => {
+      const here = group.members.filter((member) => entry.bases.some((base) => base.parts.some((part) => part.key === member.key)));
+      const owners = new Set(here.map((member) => entry.bases.findIndex((base) => base.parts.includes(member))));
+      if (!entry.main || here.length < 2 || owners.size < 2) return;
+      const heights = [...new Set(here.map(roundedHeight))].sort((a, b) => a - b);
+      const spread = heights[heights.length - 1] - heights[0];
+      const info = {
+        enabled: true,
+        reason: '',
+        heights,
+        count: here.length,
+        on: s.groupOn.has(group.id)
+          ? s.groupOn.get(group.id)
+          : spread <= CONFIG.unionDefaultSpread && here.every((member) => partUse(member.code) === 'default'),
+      };
+      let ring = null;
+      if (!merged) {
+        info.enabled = false;
+        info.reason = 'Merge the bases into one body first.';
+      } else if (here.some((member) => !upperItems.some((item) => item.key === member.key))) {
+        info.enabled = false;
+        info.reason = 'Include all the pieces to merge them.';
+      } else {
+        ring = unionAll(here);
+        if (!ring) {
+          info.enabled = false;
+          info.reason = 'The pieces do not share a wall.';
+        }
+      }
+      plan.groupInfo.set(group.id, info);
+      if (info.enabled && info.on && !s.flat) {
+        const chosen = s.groupHeight.get(group.id);
+        const value = heights.includes(chosen) ? chosen : heights[heights.length - 1];
+        info.height = value;
+        const sample = here.slice().sort((a, b) => heightOf(b) - heightOf(a))[0];
+        const virtual = virtualItem(`merge-${group.id}`, ring, value, sample.code);
+        virtual.mergedFrom = here;
+        upperItems = upperItems.filter((item) => !here.some((member) => member.key === item.key));
+        upperItems.push(virtual);
+      }
+    });
+
+    const cluster = [...(ground ? [ground] : []), ...baseParts, ...upperItems];
+    const tagsOf = (item) => {
+      const tags = partTags(item, cluster);
+      const kind = CONFIG.partKinds[item.code];
+      if (kind) tags['building:part'] = kind;
+      return tags;
+    };
+    const top = Math.max(...cluster.map(heightOf));
+    const chosen = baseItems.slice().sort((a, b) => b.area - a.area)[0];
+    const outlineBase = outlineTags(chosen.props);
+    delete outlineBase.height;
+    if (top >= CONFIG.minHeight) outlineBase.height = String(round1(top));
+    const record = addressFor([...baseItems].sort((a, b) => b.area - a.area));
+    Object.assign(outlineBase, addressTags(record, s.fields));
+
+    const parts = [];
+    if (!s.flat) {
+      const rows = [
+        ...baseParts.map((item) => ({ item, role: 'base' })),
+        ...upperItems.map((item) => ({ item, role: 'upper' })),
+      ];
+      rows.forEach(({ item, role }) => parts.push({ item, role, tags: tagsOf(item), ring: item.ring }));
+    }
+    const needsGround = Boolean(ground) && !s.flat && upperItems.length > 0;
+    const groundPart = needsGround ? { item: ground, role: 'ground', tags: tagsOf(ground), ring: ground.ring } : null;
+
+    const building = {
+      address: record,
+      main: entry.main,
+      flat: s.flat,
+      outline: { ring: outlineRing, tags: outlineBase },
+      ground: groundPart,
+      parts,
+      top,
+      existing: null,
+      options: [],
+      blocked: false,
+      bases: baseItems,
+    };
+
+    const probe = virtualItem('outline', outlineRing, top, 'A101');
+    const found = classify(ctx, s.loc, probe, false);
+    if (found.outline) {
+      const ring = ctx.graph().childNodes(found.outline).map((node) => node.loc);
+      const olds = partsInside(ctx, found.outline);
+      const options = [
+        { value: 'update', label: `Update its outline${olds.length ? ` (it has ${olds.length} part${olds.length === 1 ? '' : 's'})` : ''}`, enabled: found.kind !== 'create', reason: '' },
+        { value: 'parts', label: 'Add the selection to it as parts', enabled: found.kind === 'container' && !s.flat, reason: found.kind !== 'container' ? 'Only when the selection lies inside it.' : 'Not with a building without parts.' },
+        { value: 'create', label: 'Ignore it and create a new building', enabled: true, reason: '' },
+        { value: 'tags', label: 'Only set its address and name, keep its shape', enabled: Object.keys(outlineBase).some((key) => FILL_KEYS.includes(key)), reason: 'The cadastre has no address for it.' },
+      ];
+      if (found.kind === 'create') options[0].enabled = false;
+      const fallback = { update: 'update', container: 'parts', conflict: null, create: 'create' }[found.kind];
+      let action = entry.main ? s.existingAction : null;
+      if (!entry.main) action = found.kind === 'update' ? 'update' : 'create';
+      if (!action || !options.find((option) => option.value === action && option.enabled)) {
+        action = options.find((option) => option.value === fallback && option.enabled) ? fallback : null;
+      }
+      if (found.kind === 'create' && found.inside) action = 'create';
+      building.existing = {
+        kind: found.kind,
+        way: found.outline,
+        ring,
+        olds,
+        action,
+        removeParts: s.flat ? true : entry.main && s.removeParts,
+        inside: Boolean(found.inside),
+      };
+      building.options = options;
+      if (found.kind === 'create') building.existing = found.inside ? { ...building.existing, action: 'create' } : null;
+      if (entry.main && building.existing && !action) {
+        building.blocked = true;
+        plan.notes.push('An existing building here differs a lot in size. Choose what to do with it.');
+      }
+    }
+    return building;
+  }
+
+  /**
+   * A part marked as split off becomes a building of its own and the base loses its footprint,
+   * so the base keeps the rest of its shape. Parts standing on the split part go with it.
+   */
+  function composeExpand(base, plan) {
+    const splits = base.parts.filter((part) => compose.split.has(part.key));
+    if (!splits.length) return { main: base, extra: [] };
+    let ring = base.item.ring;
+    const extra = [];
+    for (const part of splits) {
+      const rest = ringDifference(ring, part.ring);
+      if (!rest) {
+        plan.notes.push(`${describe(part)} is not against the edge of its base, so it cannot be split off.`);
+        return null;
+      }
+      ring = closedRing(rest);
+      extra.push({
+        item: part,
+        promoted: false,
+        parts: base.parts.filter((other) => other.key !== part.key && !compose.split.has(other.key) && insideRing(other, part.ring)),
+      });
+    }
+    const moved = new Set(extra.flatMap((entry) => entry.parts.map((part) => part.key)));
+    const item = { ...base.item, ring, bounds: ringBounds(ring), area: ringArea(ring) };
+    return {
+      main: { item, promoted: base.promoted, parts: base.parts.filter((part) => !compose.split.has(part.key) && !moved.has(part.key)) },
+      extra,
+    };
+  }
+
+  function composePlan(ctx) {
+    const s = compose;
+    const plan = { buildings: [], ignored: [], notes: [], ok: false, unionInfo: null, groupInfo: new Map() };
+    const inBases = [];
+    const entries = [];
+    const extras = [];
+    for (const base of s.bases) {
+      const mode = s.mode.get(base.item.key);
+      if (mode === 'ignore') {
+        plan.ignored.push(base.item, ...base.parts);
+        continue;
+      }
+      const expanded = composeExpand(base, plan);
+      if (!expanded) return plan;
+      if (mode === 'in') inBases.push(expanded.main);
+      else entries.push({ bases: [expanded.main], main: false });
+      extras.push(...expanded.extra);
+    }
+    if (inBases.length) entries.unshift({ bases: inBases, main: true });
+    extras.forEach((base) => entries.push({ bases: [base], main: false }));
+    if (!entries.length) {
+      plan.notes.push('Choose at least one base to map.');
+      return plan;
+    }
+    for (const entry of entries) {
+      const building = composeBuilding(ctx, entry, plan);
+      if (!building) return plan;
+      plan.buildings.push(building);
+    }
+    plan.ok = !plan.buildings.some((building) => building.blocked);
+    return plan;
+  }
+
+  /** Runs one building of the plan against the editor. */
+  function composeExecute(ctx, building) {
+    const iD = (ctx && ctx.lib) || window.iD;
+    const existing = building.existing;
+    const action = existing ? existing.action : 'create';
+    const tagMap = new Map(building.parts.map((part) => [part.item.key, part.tags]));
+    if (building.ground) tagMap.set(building.ground.item.key, building.ground.tags);
+
+    if (action === 'tags') {
+      const result = applyTagsOnly(ctx, existing.way.id, building.outline.tags);
+      return { id: existing.way.id, text: tagsOnlyText(result) };
+    }
+
+    if (action === 'parts') {
+      const outline = ctx.graph().entity(existing.way.id);
+      const outlineHeight = Number(outline.tags.height);
+      const rows = [...(building.ground ? [building.ground] : []), ...building.parts];
+      const items = rows.map((row) => row.item).filter((item) => !isMappedPart(ctx, item));
+      if (!items.length) return { id: outline.id, text: 'Everything selected is already mapped as parts here.' };
+      const tagsFor = (item) => {
+        const tags = { ...tagMap.get(item.key) };
+        if (!tags.min_height && Number.isFinite(outlineHeight) && outlineHeight >= 0.5 && heightOf(item) > outlineHeight + 0.05) {
+          tags.min_height = String(round1(outlineHeight));
+        }
+        return tags;
+      };
+      const empty = !hasPartsInside(ctx, outline, existing.ring);
+      const groundTags = empty
+        ? Number.isFinite(outlineHeight)
+          ? withSource({ 'building:part': 'yes', height: String(outline.tags.height) })
+          : withSource({ 'building:part': 'yes' })
+        : null;
+      const result = addPartsTo(ctx, outline.id, items, tagsFor, groundTags, Math.max(...items.map(heightOf)));
+      if (!result) return { id: outline.id, text: 'Footprint has too few points.' };
+      ctx.perform(...result.actions, 'Add building parts from Rio buildings service');
+      applyTagsOnly(ctx, outline.id, building.outline.tags);
+      return { id: outline.id, text: `Added ${items.length} part(s) to the building here.` };
+    }
+
+    let outlineId;
+    let removed = 0;
+    if (action === 'update') {
+      const olds = existing.removeParts ? partsInside(ctx, existing.way) : [];
+      const replace = replaceGeometryAction(ctx, existing.way, { ring: building.outline.ring, props: {} }, true, null, olds.map((part) => part.id));
+      if (!replace) return { id: null, text: 'Footprint has too few points.' };
+      ctx.perform(replace, ...olds.map((part) => iD.actionDeleteWay(part.id)), 'Update building outline from Rio buildings service');
+      outlineId = existing.way.id;
+      removed = olds.length;
+      const wanted = building.outline.tags;
+      ctx.perform((g) => {
+        const way = g.entity(outlineId);
+        const tags = { ...way.tags };
+        if (wanted.height) {
+          const current = Number(tags.height);
+          if (building.flat || !Number.isFinite(current) || current < Number(wanted.height)) tags.height = wanted.height;
+        }
+        return g.replace(way.update({ tags: fillMissing(tags, wanted).tags }));
+      }, 'Set building tags from Rio buildings service');
+    } else {
+      const built = newBuildingActions(ctx, { ring: building.outline.ring }, building.outline.tags);
+      if (!built) return { id: null, text: 'Footprint has too few points.' };
+      ctx.perform(...built.actions, 'Add building from Rio buildings service');
+      outlineId = built.wayId;
+    }
+
+    let added = 0;
+    if (!building.flat) {
+      const todo = building.parts.filter((part) => !isMappedPart(ctx, part.item));
+      const needGround = building.ground && !isMappedPart(ctx, building.ground.item);
+      if (todo.length || needGround) {
+        const result = addPartsTo(
+          ctx,
+          outlineId,
+          todo.map((part) => part.item),
+          (item) => tagMap.get(item.key),
+          needGround ? building.ground.tags : null,
+          building.top,
+        );
+        if (result) {
+          ctx.perform(...result.actions, 'Add building parts from Rio buildings service');
+          added = result.described.length;
+        }
+      }
+    }
+    const verb = action === 'update' ? 'Updated the building' : 'Added a building';
+    const height = building.outline.tags.height ? `, ${building.outline.tags.height} m` : '';
+    return {
+      id: outlineId,
+      text: `${verb}${height}${added ? ` with ${added} part(s)` : ''}${removed ? `, removed ${removed} old part(s)` : ''}.`,
+    };
+  }
+
+  function composeApply(given) {
+    const ctx = given || getContext();
+    if (!ctx || !compose.open) return;
+    // The editor stays live under the panel, so the plan is rebuilt from its current state.
+    const plan = composePlan(ctx);
+    compose.plan = plan;
+    if (!plan.ok) {
+      composeRender();
+      toast(plan.notes[0] || 'Nothing to apply with these choices.');
+      return;
+    }
+    const messages = [];
+    const before = ctx.graph();
+    ctx.batch(() => {
+      const ids = [];
+      plan.buildings.forEach((building) => {
+        const result = composeExecute(ctx, building);
+        if (result.id) ids.push(result.id);
+        messages.push(result.text);
+      });
+      if (ids.length) ctx.select(ids);
+    });
+    if (ctx.graph() !== before) addChangesetSource(ctx);
+    composeClose();
+    toast(messages.join(' '));
+  }
+
+  function composeClose() {
+    compose.open = false;
+    cancelAnimationFrame(compose.frame);
+    compose.frame = 0;
+    if (compose.panel) compose.panel.style.display = 'none';
+    if (compose.svg) compose.svg.style.display = 'none';
+  }
+
+  // Panel. Every style goes through element.style, which a page policy on inline style
+  // elements does not block.
+
+  const PANEL_STYLE = {
+    position: 'fixed',
+    zIndex: '99996',
+    boxSizing: 'border-box',
+    overflowY: 'auto',
+    padding: '10px',
+    borderRadius: '8px',
+    background: 'rgba(24,24,24,0.96)',
+    color: '#fff',
+    font: '13px/1.4 sans-serif',
+    display: 'none',
+    boxShadow: '0 4px 18px rgba(0,0,0,0.45)',
+  };
+
+  function css(node, declarations) {
+    Object.assign(node.style, declarations);
+    return node;
+  }
+
+  function make(tag, declarations, text) {
+    const node = document.createElement(tag);
+    if (declarations) css(node, declarations);
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function composeEnsureUi() {
+    if (compose.panel) return;
+    compose.panel = css(make('div'), PANEL_STYLE);
+    compose.panel.id = 'building-picker-panel';
+    document.body.appendChild(compose.panel);
+    compose.svg = document.createElementNS(SVG_NS, 'svg');
+    compose.svg.id = 'building-picker-overlay';
+    compose.svg.style.cssText =
+      'position:fixed;left:0;top:0;width:0;height:0;overflow:hidden;z-index:99989;pointer-events:none;display:none;';
+    document.body.appendChild(compose.svg);
+  }
+
+  function composePlace() {
     const ctx = getContext();
-    picker.layout = ctx && picker.items.length ? pickerLayout(ctx) : null;
-    pickerRender();
-    pickerDrawOnce();
-  }
-
-  function pickerEnsureUi() {
-    if (picker.panel) return;
-    const style = document.createElement('style');
-    style.textContent =
-      '#building-picker-toggle{position:fixed;z-index:99996;padding:6px 10px;border:0;border-radius:4px;background:#222;color:#fff;font:13px sans-serif;cursor:pointer;opacity:.9}' +
-      '#building-picker-toggle.on{background:#0a84ff}' +
-      '#building-picker-panel{position:fixed;z-index:99996;width:290px;max-height:62vh;overflow:auto;padding:10px;border-radius:6px;background:rgba(24,24,24,.94);color:#fff;font:13px/1.4 sans-serif;display:none}' +
-      '#building-picker-panel label{display:flex;gap:6px;align-items:center;padding:2px 0;cursor:pointer}' +
-      '#building-picker-panel .bp-row:hover{background:rgba(255,255,255,.1)}' +
-      '#building-picker-panel .bp-head{font-weight:bold;margin:8px 0 2px}' +
-      '#building-picker-panel .bp-note{color:#ffb340;margin:4px 0}' +
-      '#building-picker-panel .bp-sum{margin:8px 0;color:#9ae59a}' +
-      '#building-picker-panel button{margin-right:6px;padding:5px 10px;border:0;border-radius:4px;background:#0a84ff;color:#fff;cursor:pointer}' +
-      '#building-picker-panel button.alt{background:#555}' +
-      '#building-picker-panel button:disabled{opacity:.4;cursor:default}' +
-      'html.building-picker-mode .main-map, html.building-picker-mode .main-map *{cursor:crosshair !important}';
-    document.head.appendChild(style);
-    picker.button = document.createElement('button');
-    picker.button.id = 'building-picker-toggle';
-    picker.button.textContent = 'Building picker';
-    picker.button.addEventListener('click', () => pickerSetMode(!picker.on));
-    document.body.appendChild(picker.button);
-    picker.panel = document.createElement('div');
-    picker.panel.id = 'building-picker-panel';
-    document.body.appendChild(picker.panel);
-    picker.svg = document.createElementNS(SVG_NS, 'svg');
-    picker.svg.id = 'building-picker-overlay';
-    picker.svg.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;overflow:hidden;z-index:99989;pointer-events:none;display:none;';
-    document.body.appendChild(picker.svg);
-  }
-
-  function pickerPlace() {
-    const ctx = getContext();
-    if (!ctx || !picker.button) return;
-    // The map canvas can be larger than the visible area (Rapid overscans it), so use the wrapper when there is one.
+    if (!ctx || !compose.panel) return;
     const wrapper = document.querySelector('.main-map');
     const rect = (wrapper || mapNodeOf(ctx)).getBoundingClientRect();
-    const left = Math.max(rect.left, 0) + 10;
     const top = Math.max(rect.top, 0) + 10;
-    picker.button.style.left = `${left}px`;
-    picker.button.style.top = `${top}px`;
-    picker.panel.style.left = `${left}px`;
-    picker.panel.style.top = `${top + 38}px`;
+    const width = Math.max(Math.min(340, rect.width - 20), 220);
+    const clickX = compose.click ? compose.click.x : rect.left;
+    // The panel goes on the side of the map away from the click, so the building stays visible.
+    const right = clickX < rect.left + rect.width / 2;
+    const left = right ? rect.left + rect.width - width - 10 : Math.max(rect.left, 0) + 10;
+    css(compose.panel, {
+      left: `${Math.max(left, 0)}px`,
+      top: `${top}px`,
+      width: `${width}px`,
+      maxHeight: `${Math.max(window.innerHeight - top - 20, 160)}px`,
+    });
   }
 
-  function pickerSetMode(on) {
-    pickerEnsureUi();
-    picker.on = on;
-    picker.button.classList.toggle('on', on);
-    picker.button.textContent = on ? 'Building picker: on' : 'Building picker';
-    document.documentElement.classList.toggle('building-picker-mode', on);
-    if (on) {
-      hidePreview();
-      toast('Building picker on. Click a building to choose its footprints. Shift+click toggles one. Esc leaves.');
-    } else {
-      pickerClearSet();
+  function composeOpen() {
+    composeEnsureUi();
+    compose.open = true;
+    compose.checked = false;
+    composeRefresh();
+  }
+
+  function composeRefresh() {
+    const ctx = getContext();
+    if (!ctx || !compose.open) return;
+    compose.plan = composePlan(ctx);
+    composeRender();
+    cancelAnimationFrame(compose.frame);
+    composeDraw();
+  }
+
+  function composeSelfCheck() {
+    const panel = compose.panel;
+    const computed = window.getComputedStyle(panel);
+    const box = panel.getBoundingClientRect();
+    const sized = box.width > 0 && box.height > 0;
+    const onScreen = !sized || (box.right > 0 && box.bottom > 0 && box.left < window.innerWidth && box.top < window.innerHeight);
+    if (computed.position !== 'fixed' || !onScreen) {
+      toast(`Building picker ${VERSION}: the panel could not be placed on the screen.`);
     }
-    pickerPlace();
-    pickerRender();
   }
 
-  function pickerRender() {
-    if (!picker.panel) return;
-    const panel = picker.panel;
-    if (!picker.on || !picker.items.length) {
+  function composeHeightLabel(item) {
+    const height = heightValue(item.props);
+    return height ? `${height} m` : 'n/a';
+  }
+
+  function composeChips(options, value, onPick, disabled) {
+    const row = make('span', { display: 'inline-flex', gap: '4px', flexWrap: 'wrap', marginLeft: '6px' });
+    options.forEach((option) => {
+      const chip = make('button', {
+        padding: '1px 7px',
+        border: '1px solid #666',
+        borderRadius: '10px',
+        background: option === value ? '#0a84ff' : 'transparent',
+        color: '#fff',
+        cursor: disabled ? 'default' : 'pointer',
+        opacity: disabled ? '0.45' : '1',
+        font: '12px sans-serif',
+      }, `${option} m`);
+      chip.disabled = Boolean(disabled);
+      chip.addEventListener('click', () => onPick(option));
+      row.appendChild(chip);
+    });
+    return row;
+  }
+
+  function composeCheckbox(label, checked, onChange, disabled, hint) {
+    const row = make('label', { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '6px', padding: '2px 0', cursor: disabled ? 'default' : 'pointer', opacity: disabled ? '0.5' : '1' });
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = Boolean(checked);
+    box.disabled = Boolean(disabled);
+    box.addEventListener('change', () => onChange(box.checked));
+    row.append(box, make('span', null, label));
+    if (hint) row.appendChild(make('span', { color: '#ffb340', fontSize: '12px' }, hint));
+    return row;
+  }
+
+  function composeLink(label, title, onClick, state = {}) {
+    const button = make('button', {
+      padding: '0 6px',
+      border: '1px solid #666',
+      borderRadius: '10px',
+      background: state.active ? '#0a84ff' : 'transparent',
+      color: state.active ? '#fff' : '#9ec9ff',
+      cursor: state.disabled ? 'default' : 'pointer',
+      opacity: state.disabled ? '0.45' : '1',
+      font: '11px sans-serif',
+      whiteSpace: 'nowrap',
+    }, label);
+    button.title = title;
+    button.disabled = Boolean(state.disabled);
+    button.addEventListener('click', onClick);
+    return button;
+  }
+
+  function composeRender() {
+    const panel = compose.panel;
+    if (!panel) return;
+    if (!compose.open) {
       panel.style.display = 'none';
       return;
     }
-    pickerPlace();
+    composePlace();
     panel.style.display = 'block';
     panel.textContent = '';
-    const layout = picker.layout;
-    const add = (tagName, className, text) => {
-      const node = document.createElement(tagName);
-      if (className) node.className = className;
-      if (text !== undefined) node.textContent = text;
-      panel.appendChild(node);
-      return node;
-    };
-    add('div', 'bp-head', 'Footprints');
-    picker.items.forEach((item, index) => {
-      const row = document.createElement('label');
-      row.className = 'bp-row';
-      const box = document.createElement('input');
-      box.type = 'checkbox';
-      box.checked = picker.checked.has(item.key);
-      box.addEventListener('change', () => {
-        if (box.checked) picker.checked.add(item.key);
-        else picker.checked.delete(item.key);
-        pickerRefresh();
+    const plan = compose.plan;
+    const heading = (text) => panel.appendChild(make('div', { fontWeight: 'bold', margin: '10px 0 3px', color: '#9ec9ff' }, text));
+    const titleRow = make('div', { display: 'flex', justifyContent: 'space-between', alignItems: 'center' });
+    titleRow.append(make('span', { fontWeight: 'bold' }, `Building picker ${VERSION}`), make('span', { color: '#aaa', fontSize: '12px' }, 'Enter applies, Esc cancels'));
+    panel.appendChild(titleRow);
+
+    heading('Footprints');
+    compose.bases.forEach((entry, index) => {
+      const mode = compose.mode.get(entry.item.key);
+      const row = make('div', { margin: '4px 0 2px', padding: '3px 4px', borderRadius: '4px', background: 'rgba(255,255,255,0.06)' });
+      const swatch = make('span', { display: 'inline-block', width: '10px', height: '10px', borderRadius: '2px', marginRight: '6px', background: PREVIEW_COLORS[index % PREVIEW_COLORS.length] });
+      const house = houseNumberOf(entry.item);
+      const head = make('div', { display: 'flex', alignItems: 'center', gap: '4px' });
+      head.append(swatch, make('span', null, `${composeHeightLabel(entry.item)} · ${entry.item.code} · ${Math.round(entry.item.area)} m²${house ? ` · no. ${house}` : ''}`));
+      if (entry.promoted) {
+        head.appendChild(
+          composeLink('Use as part again', 'This footprint is mapped as a building of its own. Click to make it a part again.', () => {
+            composeTogglePromoted(entry.item.key);
+            composeRefresh();
+          }),
+        );
+      }
+      row.appendChild(head);
+      const modes = make('div', { display: 'flex', gap: '4px', marginTop: '3px' });
+      [['in', 'In this building'], ['apart', 'Separate building'], ['ignore', 'Ignore']].forEach(([value, label]) => {
+        const button = make('button', {
+          padding: '2px 7px',
+          border: '1px solid #666',
+          borderRadius: '4px',
+          background: mode === value ? '#0a84ff' : 'transparent',
+          color: '#fff',
+          cursor: 'pointer',
+          font: '12px sans-serif',
+        }, label);
+        button.addEventListener('click', () => {
+          compose.mode.set(entry.item.key, value);
+          composeRefresh();
+        });
+        modes.appendChild(button);
       });
-      const swatch = document.createElement('span');
-      swatch.style.cssText = `width:10px;height:10px;border-radius:2px;background:${PREVIEW_COLORS[index % PREVIEW_COLORS.length]}`;
-      const height = heightValue(item.props);
-      const text = document.createElement('span');
-      text.textContent = `${height ? `${height} m` : 'n/a'} · ${item.code} · ${Math.round(item.area)} m²`;
-      row.append(box, swatch, text);
+      row.appendChild(modes);
       row.addEventListener('mouseenter', () => {
-        picker.focus = item.key;
-        pickerDrawOnce();
+        compose.focus = entry.item.key;
       });
       row.addEventListener('mouseleave', () => {
-        picker.focus = null;
-        pickerDrawOnce();
+        compose.focus = null;
       });
       panel.appendChild(row);
-    });
-    add('div', 'bp-head', 'Result');
-    STRUCTURES.forEach(([value, label]) => {
-      const row = document.createElement('label');
-      const radio = document.createElement('input');
-      radio.type = 'radio';
-      radio.name = 'building-picker-structure';
-      radio.checked = picker.structure === value;
-      radio.addEventListener('change', () => {
-        picker.structure = value;
-        pickerRefresh();
+      entry.parts.forEach((part) => {
+        const kind = CONFIG.partKinds[part.code] || 'part';
+        const optional = partUse(part.code) === 'optional';
+        const line = composeCheckbox(
+          `${composeHeightLabel(part)} · ${part.code} · ${Math.round(part.area)} m² · ${kind}`,
+          compose.include.has(part.key) || compose.split.has(part.key),
+          (checked) => {
+            if (checked) compose.include.add(part.key);
+            else compose.include.delete(part.key);
+            composeRefresh();
+          },
+          mode === 'ignore' || compose.split.has(part.key),
+          compose.split.has(part.key) ? 'own building' : optional && !compose.include.has(part.key) ? 'off by default' : '',
+        );
+        css(line, { marginLeft: '16px' });
+        const rest = mode === 'ignore' ? null : ringDifference(entry.item.ring, part.ring);
+        const split = compose.split.has(part.key);
+        const buttons = make('span', { display: 'inline-flex', gap: '4px', marginLeft: 'auto' });
+        buttons.append(
+          composeLink(
+            'Split off',
+            rest || split
+              ? 'Map this footprint as a building of its own, and the rest of the base as another building next to it.'
+              : 'Only a part against the edge of its base can be split off.',
+            (event) => {
+              event.preventDefault();
+              if (split) compose.split.delete(part.key);
+              else compose.split.add(part.key);
+              composeRefresh();
+            },
+            { active: split, disabled: mode === 'ignore' || (!rest && !split) },
+          ),
+          composeLink(
+            'Use as building',
+            'Map this footprint as the building, for when the footprint it stands on is only the lot or yard.',
+            (event) => {
+              event.preventDefault();
+              compose.split.delete(part.key);
+              composeTogglePromoted(part.key);
+              composeRefresh();
+            },
+            { disabled: mode === 'ignore' },
+          ),
+        );
+        line.appendChild(buttons);
+        line.addEventListener('mouseenter', () => {
+          compose.focus = part.key;
+        });
+        line.addEventListener('mouseleave', () => {
+          compose.focus = null;
+        });
+        panel.appendChild(line);
       });
-      const text = document.createElement('span');
-      text.textContent = label;
-      row.append(radio, text);
-      panel.appendChild(row);
     });
-    if (layout && layout.existing) {
-      const row = document.createElement('label');
-      const box = document.createElement('input');
-      box.type = 'checkbox';
-      box.checked = picker.replace;
-      box.addEventListener('change', () => {
-        picker.replace = box.checked;
-        pickerRefresh();
-      });
-      const text = document.createElement('span');
-      text.textContent = `Replace the building here${layout.removable ? ` (removes ${layout.removable} part${layout.removable === 1 ? '' : 's'})` : ''}`;
-      row.append(box, text);
+
+    heading('Merge and structure');
+    panel.appendChild(
+      composeCheckbox('One building without parts', compose.flat, (checked) => {
+        compose.flat = checked;
+        composeRefresh();
+      }),
+    );
+    if (plan && plan.unionInfo && plan.unionInfo.shown) {
+      const row = composeCheckbox('Merge the bases into one body', compose.unionBases, (checked) => {
+        compose.unionBases = checked;
+        composeRefresh();
+      }, compose.flat);
+      if (compose.unionBases && !compose.flat && plan.unionInfo.height) {
+        row.appendChild(
+          composeChips(plan.unionInfo.height.options, plan.unionInfo.height.value, (value) => {
+            compose.unionHeight = value;
+            composeRefresh();
+          }),
+        );
+      }
       panel.appendChild(row);
     }
-    if (layout) layout.notes.forEach((note) => add('div', 'bp-note', note));
-    if (layout && layout.ok) add('div', 'bp-sum', layout.summary);
-    const buttons = add('div');
-    const apply = document.createElement('button');
-    apply.textContent = 'Apply';
-    apply.disabled = !(layout && layout.ok);
-    apply.addEventListener('click', () => pickerApply());
-    const clear = document.createElement('button');
-    clear.className = 'alt';
-    clear.textContent = 'Clear';
-    clear.addEventListener('click', pickerClearSet);
-    buttons.append(apply, clear);
+    compose.groups.forEach((group) => {
+      const info = plan && plan.groupInfo.get(group.id);
+      if (!info) return;
+      const enabled = info.enabled && !compose.flat;
+      const row = composeCheckbox(
+        `Merge ${info.count} roof pieces (${info.heights.join(', ')} m)`,
+        info.on && enabled,
+        (checked) => {
+          compose.groupOn.set(group.id, checked);
+          composeRefresh();
+        },
+        !enabled,
+        !enabled && !compose.flat ? info.reason : '',
+      );
+      if (enabled && info.on) {
+        row.appendChild(
+          composeChips(info.heights, info.height, (value) => {
+            compose.groupHeight.set(group.id, value);
+            composeRefresh();
+          }),
+        );
+      }
+      row.addEventListener('mouseenter', () => {
+        compose.focus = group.id;
+      });
+      row.addEventListener('mouseleave', () => {
+        compose.focus = null;
+      });
+      panel.appendChild(row);
+    });
+
+    if (plan && plan.buildings.length) {
+      heading('Result');
+      plan.buildings.forEach((building, index) => {
+        const box = make('div', { margin: '2px 0 6px' });
+        box.appendChild(
+          make('div', { color: '#9ae59a' }, `Building ${plan.buildings.length > 1 ? index + 1 : ''}: outline ${building.outline.tags.height ? `${building.outline.tags.height} m` : 'no height'}${building.parts.length || building.ground ? ' (tallest part included)' : ''}`.replace('Building :', 'Building:')),
+        );
+        const rows = [...(building.ground ? [building.ground] : []), ...building.parts];
+        rows.forEach((row) => {
+          const label = row.role === 'ground' ? 'ground' : row.role === 'base' ? 'base' : row.item.virtual ? 'merged' : row.item.code;
+          const from = row.tags.min_height ? ` from ${row.tags.min_height}` : '';
+          box.appendChild(make('div', { marginLeft: '10px', color: '#ddd' }, `${label}: ${row.tags.height ? `${row.tags.height} m` : 'n/a'}${from} · ${row.tags['building:part']}`));
+        });
+        if (building.flat) box.appendChild(make('div', { marginLeft: '10px', color: '#ddd' }, 'no parts'));
+        const filled = Object.entries(building.outline.tags).filter(([key]) => FILL_KEYS.includes(key) || key === 'source');
+        if (filled.length) box.appendChild(make('div', { marginLeft: '10px', color: '#ddd' }, filled.map(([key, value]) => `${key.replace('addr:', '')}=${value}`).join(' · ')));
+        panel.appendChild(box);
+      });
+      if (plan.ignored.length) {
+        panel.appendChild(make('div', { color: '#aaa', fontSize: '12px' }, `Left out: ${plan.ignored.length} footprint${plan.ignored.length === 1 ? '' : 's'}`));
+      }
+    }
+
+    const main = plan && plan.buildings.find((building) => building.main && building.existing);
+    if (main) {
+      heading('Building already here');
+      main.options.forEach((option) => {
+        const row = make('label', { display: 'flex', alignItems: 'center', gap: '6px', padding: '2px 0', opacity: option.enabled ? '1' : '0.5' });
+        const radio = document.createElement('input');
+        radio.type = 'radio';
+        radio.name = 'building-picker-existing';
+        radio.checked = main.existing.action === option.value;
+        radio.disabled = !option.enabled;
+        radio.addEventListener('change', () => {
+          compose.existingAction = option.value;
+          composeRefresh();
+        });
+        row.append(radio, make('span', null, option.label));
+        if (!option.enabled && option.reason) row.appendChild(make('span', { color: '#ffb340', fontSize: '12px' }, option.reason));
+        panel.appendChild(row);
+      });
+      if (main.existing.action === 'update' && main.existing.olds.length) {
+        panel.appendChild(
+          css(
+            composeCheckbox(`Remove its ${main.existing.olds.length} old part${main.existing.olds.length === 1 ? '' : 's'}`, main.existing.removeParts, (checked) => {
+              compose.removeParts = checked;
+              composeRefresh();
+            }, compose.flat, compose.flat ? 'always, without parts' : ''),
+            { marginLeft: '16px' },
+          ),
+        );
+      }
+    }
+
+    const withAddress = plan && plan.buildings.find((building) => building.address);
+    heading('Address and name');
+    if (!withAddress) {
+      panel.appendChild(make('div', { color: '#aaa', fontSize: '12px' }, 'The cadastre has no address for these footprints.'));
+    } else {
+      const record = withAddress.address;
+      const labels = [
+        ['street', 'Street', record.street],
+        ['number', 'Number', record.number],
+        ['suburb', 'Suburb', record.suburb],
+        ['city', 'City', `${CONFIG.city}${CONFIG.state ? `, ${CONFIG.state}` : ''}`],
+        ['postcode', 'Postcode', record.postcode],
+        ['levels', 'Floors', record.levels],
+        ['name', 'Name', record.name],
+      ];
+      const grid = make('div', { display: 'grid', gridTemplateColumns: '1fr 1fr', columnGap: '10px' });
+      labels.forEach(([key, label, value]) => {
+        if (!value) return;
+        grid.appendChild(
+          composeCheckbox(`${label}: ${value}`, Boolean(compose.fields[key]), (checked) => {
+            compose.fields[key] = checked;
+            composeRefresh();
+          }),
+        );
+      });
+      panel.appendChild(grid);
+      const taken = withAddress.existing && withAddress.existing.way ? withAddress.existing.way.tags : null;
+      if (taken) {
+        const clash = Object.entries(withAddress.outline.tags).filter(([key, value]) => FILL_KEYS.includes(key) && taken[key] && taken[key] !== value).map(([key]) => key);
+        if (clash.length) panel.appendChild(make('div', { color: '#ffb340', fontSize: '12px' }, `The building here already has a different ${clash.join(', ')}. It is kept.`));
+      }
+    }
+
+    if (plan) plan.notes.forEach((note) => panel.appendChild(make('div', { color: '#ffb340', margin: '6px 0' }, note)));
+    const buttons = make('div', { display: 'flex', gap: '6px', marginTop: '10px' });
+    const apply = make('button', { padding: '5px 12px', border: '0', borderRadius: '4px', background: '#0a84ff', color: '#fff', cursor: 'pointer', opacity: plan && plan.ok ? '1' : '0.4' }, 'Apply');
+    apply.disabled = !(plan && plan.ok);
+    apply.addEventListener('click', () => composeApply());
+    const cancel = make('button', { padding: '5px 12px', border: '0', borderRadius: '4px', background: '#555', color: '#fff', cursor: 'pointer' }, 'Cancel');
+    cancel.addEventListener('click', composeClose);
+    buttons.append(apply, cancel);
+    panel.appendChild(buttons);
+    if (!compose.checked) {
+      compose.checked = true;
+      composeSelfCheck();
+    }
   }
 
-  function pickerDrawOnce() {
-    cancelAnimationFrame(picker.frame);
-    picker.frame = 0;
-    pickerDraw();
-  }
-
-  function pickerDraw() {
-    picker.frame = 0;
+  function composeDraw() {
+    compose.frame = 0;
     const ctx = getContext();
-    if (!ctx || !picker.svg) return;
-    if (!picker.on || !picker.items.length) {
-      picker.svg.style.display = 'none';
+    if (!ctx || !compose.svg) return;
+    if (!compose.open) {
+      compose.svg.style.display = 'none';
       return;
     }
     const rect = mapNodeOf(ctx).getBoundingClientRect();
-    Object.assign(picker.svg.style, { left: `${rect.left}px`, top: `${rect.top}px`, width: `${rect.width}px`, height: `${rect.height}px`, display: 'block' });
-    while (picker.svg.firstChild) picker.svg.removeChild(picker.svg.firstChild);
+    css(compose.svg, { left: `${rect.left}px`, top: `${rect.top}px`, width: `${rect.width}px`, height: `${rect.height}px`, display: 'block' });
+    const svg = compose.svg;
+    while (svg.firstChild) svg.removeChild(svg.firstChild);
     const points = (ring) => ring.map((p) => ctx.project(p).map((v) => v.toFixed(1)).join(',')).join(' ');
     const polygon = (ring, color, width, fill, dash) => {
       const node = document.createElementNS(SVG_NS, 'polygon');
@@ -2226,11 +2942,11 @@
       node.setAttribute('stroke-width', String(width));
       node.setAttribute('stroke-linejoin', 'round');
       if (dash) node.setAttribute('stroke-dasharray', dash);
-      picker.svg.appendChild(node);
+      svg.appendChild(node);
     };
     const label = (ring, text) => {
       const open = ring.slice(0, -1);
-      const centre = [open.reduce((s, p) => s + p[0], 0) / open.length, open.reduce((s, p) => s + p[1], 0) / open.length];
+      const centre = [open.reduce((sum, p) => sum + p[0], 0) / open.length, open.reduce((sum, p) => sum + p[1], 0) / open.length];
       const [x, y] = ctx.project(centre);
       const node = document.createElementNS(SVG_NS, 'text');
       node.setAttribute('x', x.toFixed(1));
@@ -2243,75 +2959,120 @@
       node.setAttribute('stroke-width', '3');
       node.setAttribute('paint-order', 'stroke');
       node.textContent = text;
-      picker.svg.appendChild(node);
+      svg.appendChild(node);
     };
-    picker.items.filter((item) => !picker.checked.has(item.key)).forEach((item) => polygon(item.ring, '#9a9a9a', 1.5, 0.05, '4 4'));
-    const layout = picker.layout;
-    if (layout && layout.existing && picker.replace) polygon(layout.existing.ring, '#ff453a', 3, 0.1, '7 5');
-    if (layout) {
-      const order = { building: 0, part: 1, outline: 2 };
-      let part = 0;
-      [...layout.shapes].sort((a, b) => order[a.role] - order[b.role]).forEach((shape) => {
-        if (shape.role === 'outline') polygon(shape.ring, '#0a84ff', 3.5, 0.1);
-        else if (shape.role === 'part') polygon(shape.ring, PREVIEW_COLORS[part++ % PREVIEW_COLORS.length], 2, 0.22);
-        else polygon(shape.ring, PREVIEW_COLORS[part++ % PREVIEW_COLORS.length], 3, 0.25);
-      });
-      layout.shapes.forEach((shape) => label(shape.ring, shape.label));
-    }
-    const focused = picker.items.find((item) => item.key === picker.focus);
-    if (focused) polygon(focused.ring, '#ffffff', 4, 0.15);
-    picker.frame = requestAnimationFrame(pickerDraw);
-  }
-
-  function pickerOnPointer(event) {
-    const ctx = getContext();
-    if (!ctx || !picker.on || event.altKey || event.ctrlKey || event.metaKey) return;
-    const mapNode = mapNodeOf(ctx);
-    const inMap = overMap(ctx, event.target) && !pickerInPanel(event);
-    if (event.type === 'pointerdown') {
-      picker.down = inMap && event.button === 0 ? { x: event.clientX, y: event.clientY } : null;
-      return;
-    }
-    if (event.type === 'pointerup') {
-      const down = picker.down;
-      picker.down = null;
-      if (!down || !inMap || Math.hypot(event.clientX - down.x, event.clientY - down.y) > 5) return;
-      picker.armed = true;
-      setTimeout(() => (picker.armed = false), 500);
-      swallow(event);
-      event.stopImmediatePropagation();
-      const rect = mapNode.getBoundingClientRect();
-      const x = event.clientX - rect.left;
-      const y = event.clientY - rect.top;
-      if (event.shiftKey && picker.items.length) {
-        const here = ctx.projection.invert([x, y]);
-        const hit = picker.items.filter((item) => ringContains(item.ring, here)).sort((a, b) => a.area - b.area)[0];
-        if (hit) {
-          if (picker.checked.has(hit.key)) picker.checked.delete(hit.key);
-          else picker.checked.add(hit.key);
-          pickerRefresh();
+    const plan = compose.plan;
+    const used = new Set();
+    if (plan) {
+      plan.buildings.forEach((building) => {
+        const existing = building.existing;
+        if (existing && existing.action !== 'create' && existing.action !== 'parts' && existing.action !== 'tags') {
+          polygon(existing.ring, '#ff453a', 3, 0.08, '7 5');
+          if (existing.removeParts) existing.olds.forEach((old) => polygon(ctx.graph().childNodes(old).map((n) => n.loc), '#ff453a', 2, 0.08, '4 4'));
         }
-      } else {
-        pickerLoad(ctx, x, y);
-      }
-      return;
+      });
+      plan.ignored.forEach((item) => polygon(item.ring, '#9a9a9a', 1.5, 0.05, '4 4'));
+      let color = 0;
+      plan.buildings.forEach((building) => {
+        const rows = [...(building.ground ? [building.ground] : []), ...building.parts];
+        rows.forEach((row) => {
+          if (row.item.mergedFrom) row.item.mergedFrom.forEach((member) => used.add(member.key));
+          used.add(row.item.key);
+          polygon(row.ring, PREVIEW_COLORS[color++ % PREVIEW_COLORS.length], 2, 0.2);
+        });
+        polygon(building.outline.ring, '#0a84ff', 3.5, building.parts.length ? 0.05 : 0.2);
+        rows.forEach((row) => label(row.ring, row.tags.height ? `${row.tags.height} m` : 'n/a'));
+        if (!rows.length) label(building.outline.ring, building.outline.tags.height ? `${building.outline.tags.height} m` : 'n/a');
+      });
     }
-    if (picker.armed && (event.type === 'mouseup' || event.type === 'click')) {
+    const focused = compose.items.find((item) => item.key === compose.focus) || (compose.groups.find((group) => group.id === compose.focus) || {}).ring;
+    const focusRing = focused && focused.ring ? focused.ring : Array.isArray(focused) ? focused : null;
+    if (focusRing) polygon(focusRing, '#ffffff', 4, 0.15);
+    compose.frame = requestAnimationFrame(composeDraw);
+  }
+
+  function composeOnKey(event) {
+    if (!compose.open) return;
+    if (event.key === 'Escape') {
       swallow(event);
-      event.stopImmediatePropagation();
-      if (event.type === 'click') picker.armed = false;
+      composeClose();
+    } else if (
+      event.key === 'Enter' &&
+      compose.plan &&
+      compose.plan.ok &&
+      !(event.target instanceof Element && event.target.closest('button, input'))
+    ) {
+      swallow(event);
+      composeApply();
     }
   }
 
-  function pickerOnKey(event) {
-    if (!picker.on) return;
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      if (picker.items.length) pickerClearSet();
-      else pickerSetMode(false);
-    } else if (event.key === 'Enter' && picker.layout && picker.layout.ok && !(event.target instanceof Element && event.target.closest('button'))) {
-      event.preventDefault();
-      pickerApply();
+  /** With the panel open, the modifier and a click on a footprint changes its state instead of adding a building. */
+  function composeToggleAt(ctx, event) {
+    const rect = mapNodeOf(ctx).getBoundingClientRect();
+    const loc = ctx.projection.invert([event.clientX - rect.left, event.clientY - rect.top]);
+    const hit = compose.items.filter((item) => ringContains(item.ring, loc)).sort((a, b) => a.area - b.area)[0];
+    if (!hit) {
+      toast('No footprint of this panel here.');
+      return;
+    }
+    const base = compose.bases.find((entry) => entry.item.key === hit.key);
+    if (base) {
+      const order = ['in', 'apart', 'ignore'];
+      const labels = { in: 'in this building', apart: 'a separate building', ignore: 'left out' };
+      const next = order[(order.indexOf(compose.mode.get(hit.key)) + 1) % order.length];
+      compose.mode.set(hit.key, next);
+      toast(`${describe(hit)}: ${labels[next]}.`);
+    } else {
+      const owner = compose.bases.find((entry) => entry.parts.some((part) => part.key === hit.key));
+      if (!owner || compose.mode.get(owner.item.key) === 'ignore') {
+        toast('The base of this footprint is left out.');
+        return;
+      }
+      if (compose.split.has(hit.key)) {
+        compose.split.delete(hit.key);
+        toast(`${describe(hit)}: back to a part.`);
+      } else if (compose.include.has(hit.key)) {
+        compose.include.delete(hit.key);
+        toast(`${describe(hit)}: left out.`);
+      } else {
+        compose.include.add(hit.key);
+        toast(`${describe(hit)}: included.`);
+      }
+    }
+    composeRefresh();
+  }
+
+  /** Alt + right click on the map: opens the compose panel for the footprints there. */
+  async function onContextMenu(event) {
+    const ctx = getContext();
+    if (!ctx || !isChoiceGesture(ctx, event)) return;
+    swallow(event);
+    if (busy) return;
+    hidePreview();
+    const rect = mapNodeOf(ctx).getBoundingClientRect();
+    const x = event.clientX - rect.left;
+    const y = event.clientY - rect.top;
+    const loc = ctx.projection.invert([x, y]);
+    const radius = Math.min(Math.max(CONFIG.searchRadiusPx * metersPerPixel(ctx, x, y), 0.5), CONFIG.maxRadiusMeters);
+    busy = true;
+    try {
+      const candidates = await fetchCandidatesWide(loc);
+      const nearby = candidates.filter((c) => c.distance <= radius + 0.05);
+      if (!nearby.length) {
+        toast('No building footprint near this point.');
+        return;
+      }
+      await fetchAddresses(candidates);
+      composeInit(loc, candidates, nearby);
+      compose.click = { x: event.clientX, y: event.clientY };
+      composeOpen();
+    } catch (err) {
+      console.error('[building-picker]', err);
+      toast(`Request failed: ${err.message}`);
+    } finally {
+      busy = false;
+      hover.cache = null;
     }
   }
 
@@ -2326,14 +3087,9 @@
     document.addEventListener('mousedown', onPointerPhase, true);
     document.addEventListener('mouseup', onPointerPhase, true);
     document.addEventListener('click', onClick, true);
-    ['pointerdown', 'pointerup', 'mouseup', 'click'].forEach((type) => document.addEventListener(type, pickerOnPointer, true));
-    document.addEventListener('keydown', pickerOnKey, true);
-    pickerEnsureUi();
-    pickerPlace();
-    window.addEventListener('resize', pickerPlace);
-    const wrapper = document.querySelector('.main-map');
-    if (wrapper && typeof ResizeObserver === 'function') new ResizeObserver(() => pickerPlace()).observe(wrapper);
-    toast('Building picker ready. Hold Alt to preview, click to add. Alt+Ctrl: force a new building. Alt+right click: choose.');
+    document.addEventListener('keydown', composeOnKey, true);
+    window.addEventListener('resize', composePlace);
+    toast(`Building picker ${VERSION} ready. Hold Alt to preview, click to add. Alt+Ctrl: force a new building. Alt+Shift: only address and name. Alt+right click: choose.`);
   }
 
   if (window.__buildingPickerExpose) {
@@ -2363,10 +3119,31 @@
       addAsTwoBuildings,
       ringUnion,
       addAsGroup,
-      pickerLayout,
-      pickerApply,
-      picker,
+      compose,
+      composeInit,
+      composePlan,
+      composeApply,
+      composeClose,
+      composeTogglePromoted,
+      composeToggleAt,
+      composeEnsureUi,
+      composeRender,
+      partUse,
       stackAbove,
+      outlineTags,
+      addressCache,
+      streetCache,
+      fetchAddresses,
+      addressOf,
+      addressFor,
+      addressTags,
+      fillMissing,
+      applyTagsOnly,
+      tagsOnlyAt,
+      mergeSource,
+      baseFamily,
+      fetchCandidatesWide,
+      addChangesetSource,
     };
   }
 
