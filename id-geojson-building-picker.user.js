@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         iD building picker (Rio edificacoes)
 // @namespace    id-geojson-building-picker
-// @version      0.12.2
+// @version      0.13.0
 // @updateURL    https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @downloadURL  https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @description  Hold Alt over a building in iD or Rapid to preview its footprint from the Rio de Janeiro buildings service, then click to add it. A footprint inside an existing building becomes a building:part of it, tiers on top become parts, and new vertices connect to nodes and edges already there. Alt+Ctrl+click always creates a new building. Address, building levels and name come from the Rio cadastre and are filled by default, and every edit is credited to IPP in the object tag source and in the changeset source. Alt+Shift+click only updates the address and name of the building already mapped there. Alt+right click opens a panel (Alt+click on a footprint then changes its state) to choose the footprints, merge bases and roof pieces, and decide what happens to a building already mapped there.
@@ -16,7 +16,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '0.12.2';
+  const VERSION = '0.13.0';
 
   const CONFIG = {
     /** Modifier that must be held while clicking: altKey, ctrlKey, shiftKey or metaKey. */
@@ -57,6 +57,7 @@
     /** Value of building:part per feature type, when it is not yes. */
     partKinds: { A119: 'roof', A120: 'roof' },
     /** Roof pieces of two bases whose heights differ by at most this many meters are merged by default. */
+    minHoleArea: 3,
     unionDefaultSpread: 1,
     /** A part that does not overlap a base but lies this close to it still belongs to that base. */
     attachMeters: 1,
@@ -1568,6 +1569,106 @@
     return ring && Math.abs(ringArea(ring) - expected) <= 0.05 * expected ? ring : null;
   }
 
+  /**
+   * The outline around several footprints that share walls, with the empty space they
+   * enclose (a courtyard) as holes. Walls shared by two footprints cancel, and what is left
+   * of the edges makes the outer ring and the rings of the holes. Null when the footprints
+   * overlap, are not all joined by a wall, or touch only at a point.
+   * @param {{ring: number[][]}[]} items
+   * @returns {{ring: number[][], holes: number[][][]} | null}
+   */
+  function unionShape(items) {
+    if (items.length < 2) return null;
+    const tolerance = 0.1;
+    const origin = items[0].ring[0];
+    const xy = (p) => toLocal(origin, p);
+    const turn = (ring) => ring.reduce((sum, p, i) => {
+      const a = xy(ring[(i + ring.length - 1) % ring.length]);
+      const b = xy(p);
+      return sum + a[0] * b[1] - b[0] * a[1];
+    }, 0);
+    const rings = items.map((item) => {
+      const open = openRing(item.ring);
+      return turn(open) < 0 ? open.slice().reverse() : open;
+    });
+    if (rings.some((ring) => ring.length < 3)) return null;
+    const table = [];
+    const idOf = (p) => {
+      let index = table.findIndex((known) => distanceMeters(known, p) < tolerance);
+      if (index < 0) index = table.push(p) - 1;
+      return index;
+    };
+    const ids = rings.map((ring, which) => {
+      const others = rings.filter((_, other) => other !== which).flat();
+      const out = [];
+      ring.forEach((p, i) => {
+        out.push(p);
+        const q = ring[(i + 1) % ring.length];
+        out.push(
+          ...others
+            .filter(
+              (o) =>
+                distanceMeters(o, p) > tolerance &&
+                distanceMeters(o, q) > tolerance &&
+                segmentDistance(xy(o), xy(p), xy(q)) < tolerance,
+            )
+            .sort((a, b) => distanceMeters(a, p) - distanceMeters(b, p)),
+        );
+      });
+      return out.map(idOf);
+    });
+    const keyOf = ([u, v]) => (u < v ? `${u}-${v}` : `${v}-${u}`);
+    const byKey = new Map();
+    ids.forEach((list, which) => {
+      list
+        .map((v, i) => [v, list[(i + 1) % list.length]])
+        .filter(([u, v]) => u !== v)
+        .forEach((edge) => {
+          const key = keyOf(edge);
+          byKey.set(key, [...(byKey.get(key) || []), { edge, which }]);
+        });
+    });
+    const joined = new Map(items.map((_, i) => [i, i]));
+    const find = (i) => (joined.get(i) === i ? i : find(joined.get(i)));
+    const kept = [];
+    for (const list of byKey.values()) {
+      if (list.length === 1) kept.push(list[0].edge);
+      else if (list.length === 2 && list[0].edge[0] === list[1].edge[1] && list[0].edge[1] === list[1].edge[0]) {
+        joined.set(find(list[0].which), find(list[1].which));
+      } else return null;
+    }
+    if (new Set(items.map((_, i) => find(i))).size !== 1) return null;
+    const next = new Map();
+    for (const [u, v] of kept) {
+      if (next.has(u)) return null;
+      next.set(u, v);
+    }
+    const loops = [];
+    const seen = new Set();
+    for (const [start] of next) {
+      if (seen.has(start)) continue;
+      const loop = [];
+      let id = start;
+      while (id !== undefined && !seen.has(id)) {
+        seen.add(id);
+        loop.push(id);
+        id = next.get(id);
+      }
+      if (id !== start || loop.length < 3) return null;
+      loops.push(loop.map((vertex) => table[vertex]));
+    }
+    const outers = loops.filter((loop) => turn(loop) > 0);
+    const inners = loops.filter((loop) => turn(loop) < 0);
+    if (outers.length !== 1 || outers.length + inners.length !== loops.length) return null;
+    const total = items.reduce((sum, item) => sum + ringArea(item.ring), 0);
+    const covered = ringArea(outers[0]) - inners.reduce((sum, loop) => sum + ringArea(loop), 0);
+    if (Math.abs(covered - total) > 0.05 * total) return null;
+    return {
+      ring: closedRing(outers[0]),
+      holes: inners.filter((loop) => ringArea(loop) >= CONFIG.minHoleArea).map(closedRing),
+    };
+  }
+
   /** The footprint and the part on its edge become two buildings that share a wall. */
   function addAsTwoBuildings(ctx, primary, part) {
     const rest = ringDifference(primary.ring, part.ring);
@@ -2165,11 +2266,18 @@
   function composeBuilding(ctx, entry, plan) {
     const s = compose;
     const baseItems = entry.bases.map((base) => base.item);
-    const outlineRing = baseItems.length === 1 ? baseItems[0].ring : unionAll(baseItems);
-    if (!outlineRing) {
+    let shape = null;
+    if (baseItems.length === 1) shape = { ring: baseItems[0].ring, holes: [] };
+    else {
+      const plain = unionAll(baseItems);
+      shape = plain ? { ring: plain, holes: [] } : unionShape(baseItems);
+    }
+    if (!shape) {
       plan.notes.push('The bases in this building do not share a wall. Set one of them to a separate building.');
       return null;
     }
+    const outlineRing = shape.ring;
+    const holes = shape.holes;
     const merged = baseItems.length > 1 && s.unionBases;
     const uppers = [];
     entry.bases.forEach((base) =>
@@ -2185,6 +2293,7 @@
       const { value } = composeUnionHeight(baseItems);
       const tallest = baseItems.slice().sort((a, b) => b.area - a.area)[0];
       ground = virtualItem('body', outlineRing, value, tallest.code);
+      ground.holes = holes;
     } else if (baseItems.length === 1) {
       ground = baseItems[0];
     } else {
@@ -2197,6 +2306,7 @@
         shown: baseItems.length > 1,
         feasible: true,
         height: baseItems.length > 1 ? composeUnionHeight(baseItems) : null,
+        holes: holes.map((ring) => Math.round(ringArea(ring))),
       };
       plan.groupInfo = new Map();
     }
@@ -2272,7 +2382,7 @@
       address: record,
       main: entry.main,
       flat: s.flat,
-      outline: { ring: outlineRing, tags: outlineBase },
+      outline: { ring: outlineRing, holes, tags: outlineBase },
       ground: groundPart,
       parts,
       top,
@@ -2288,8 +2398,8 @@
       const ring = ctx.graph().childNodes(found.outline).map((node) => node.loc);
       const olds = partsInside(ctx, found.outline);
       const options = [
-        { value: 'update', label: `Update its outline${olds.length ? ` (it has ${olds.length} part${olds.length === 1 ? '' : 's'})` : ''}`, enabled: found.kind !== 'create', reason: '' },
-        { value: 'parts', label: 'Add the selection to it as parts', enabled: found.kind === 'container' && !s.flat, reason: found.kind !== 'container' ? 'Only when the selection lies inside it.' : 'Not with a building without parts.' },
+        { value: 'update', label: `Update its outline${olds.length ? ` (it has ${olds.length} part${olds.length === 1 ? '' : 's'})` : ''}`, enabled: found.kind !== 'create' && !holes.length, reason: holes.length ? 'Not for an outline with a hole.' : '' },
+        { value: 'parts', label: 'Add the selection to it as parts', enabled: found.kind === 'container' && !s.flat && !holes.length, reason: holes.length ? 'Not for an outline with a hole.' : found.kind !== 'container' ? 'Only when the selection lies inside it.' : 'Not with a building without parts.' },
         { value: 'create', label: 'Ignore it and create a new building', enabled: true, reason: '' },
         { value: 'tags', label: 'Only set its address and name, keep its shape', enabled: Object.keys(outlineBase).some((key) => FILL_KEYS.includes(key)), reason: 'The cadastre has no address for it.' },
       ];
@@ -2383,6 +2493,42 @@
     return plan;
   }
 
+  /**
+   * A new building whose outline has holes: the outer way and an inner way for each hole,
+   * with the building tags on a multipolygon relation. The ground part, when there is one,
+   * is a second relation on the same ways, so a hole passes through every layer. Parts are
+   * plain ways that snap to the same nodes.
+   */
+  function createMultipolygonBuilding(ctx, building) {
+    const iD = (ctx && ctx.lib) || window.iD;
+    const holes = building.outline.holes;
+    const parts = building.flat ? [] : building.parts;
+    const snapper = createSnapper(ctx, [building.outline.ring, ...holes, ...parts.map((part) => part.ring)]);
+    const outer = newBuildingActions(ctx, { ring: building.outline.ring }, {}, snapper);
+    const inners = holes.map((ring) => newBuildingActions(ctx, { ring }, {}, snapper));
+    if (!outer || inners.some((inner) => !inner)) return null;
+    const members = [
+      { id: outer.wayId, type: 'way', role: 'outer' },
+      ...inners.map((inner) => ({ id: inner.wayId, type: 'way', role: 'inner' })),
+    ];
+    const relation = new iD.osmRelation({ tags: { type: 'multipolygon', ...building.outline.tags }, members });
+    const actions = [...outer.actions, ...inners.flatMap((inner) => inner.actions), iD.actionAddEntity(relation)];
+    let added = 0;
+    if (building.ground && !building.flat) {
+      const ground = new iD.osmRelation({ tags: { type: 'multipolygon', ...building.ground.tags }, members });
+      actions.push(iD.actionAddEntity(ground));
+      added++;
+    }
+    parts.forEach((part) => {
+      const built = newBuildingActions(ctx, { ring: part.ring }, part.tags, snapper);
+      if (!built) return;
+      actions.push(...built.actions);
+      added++;
+    });
+    ctx.perform(...snapper.nodeActions(), ...actions, ...snapper.insertActions(), 'Add building with a hole from Rio buildings service');
+    return { id: relation.id, parts: added };
+  }
+
   /** Runs one building of the plan against the editor. */
   function composeExecute(ctx, building) {
     const iD = (ctx && ctx.lib) || window.iD;
@@ -2441,6 +2587,14 @@
         }
         return g.replace(way.update({ tags: fillMissing(tags, wanted).tags }));
       }, 'Set building tags from Rio buildings service');
+    } else if (building.outline.holes && building.outline.holes.length) {
+      const made = createMultipolygonBuilding(ctx, building);
+      if (!made) return { id: null, text: 'Footprint has too few points.' };
+      const height = building.outline.tags.height ? `, ${building.outline.tags.height} m` : '';
+      return {
+        id: made.id,
+        text: `Added a building with ${building.outline.holes.length} hole(s)${height}${made.parts ? ` and ${made.parts} part(s)` : ''}.`,
+      };
     } else {
       const built = newBuildingActions(ctx, { ring: building.outline.ring }, building.outline.tags);
       if (!built) return { id: null, text: 'Footprint has too few points.' };
@@ -2772,6 +2926,12 @@
         composeRefresh();
       }),
     );
+    if (plan && plan.unionInfo && plan.unionInfo.holes && plan.unionInfo.holes.length) {
+      panel.appendChild(
+        make('div', { color: '#ffb340', fontSize: '12px', padding: '2px 0' },
+          `The bases enclose a hole (${plan.unionInfo.holes.map((area) => `${area} m²`).join(', ')}). The outline becomes a multipolygon.`),
+      );
+    }
     if (plan && plan.unionInfo && plan.unionInfo.shown) {
       const row = composeCheckbox('Merge the bases into one body', compose.unionBases, (checked) => {
         compose.unionBases = checked;
@@ -2981,6 +3141,7 @@
           polygon(row.ring, PREVIEW_COLORS[color++ % PREVIEW_COLORS.length], 2, 0.2);
         });
         polygon(building.outline.ring, '#0a84ff', 3.5, building.parts.length ? 0.05 : 0.2);
+        (building.outline.holes || []).forEach((hole) => polygon(hole, '#ff9f0a', 2.5, 0.35, '6 3'));
         rows.forEach((row) => label(row.ring, row.tags.height ? `${row.tags.height} m` : 'n/a'));
         if (!rows.length) label(building.outline.ring, building.outline.tags.height ? `${building.outline.tags.height} m` : 'n/a');
       });
@@ -3118,6 +3279,8 @@
       ringDifference,
       addAsTwoBuildings,
       ringUnion,
+      unionShape,
+      createMultipolygonBuilding,
       addAsGroup,
       compose,
       composeInit,
