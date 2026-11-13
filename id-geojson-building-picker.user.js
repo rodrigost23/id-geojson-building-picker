@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         iD building picker (Rio edificacoes)
 // @namespace    id-geojson-building-picker
-// @version      0.13.0
+// @version      0.13.1
 // @updateURL    https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @downloadURL  https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @description  Hold Alt over a building in iD or Rapid to preview its footprint from the Rio de Janeiro buildings service, then click to add it. A footprint inside an existing building becomes a building:part of it, tiers on top become parts, and new vertices connect to nodes and edges already there. Alt+Ctrl+click always creates a new building. Address, building levels and name come from the Rio cadastre and are filled by default, and every edit is credited to IPP in the object tag source and in the changeset source. Alt+Shift+click only updates the address and name of the building already mapped there. Alt+right click opens a panel (Alt+click on a footprint then changes its state) to choose the footprints, merge bases and roof pieces, and decide what happens to a building already mapped there.
@@ -16,7 +16,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '0.13.0';
+  const VERSION = '0.13.1';
 
   const CONFIG = {
     /** Modifier that must be held while clicking: altKey, ctrlKey, shiftKey or metaKey. */
@@ -878,6 +878,34 @@
     return null;
   }
 
+  /** A building mapped as a multipolygon relation with one outer way, found by a point inside its outer ring. */
+  function findExistingRelation(ctx, target) {
+    const iD = (ctx && ctx.lib) || window.iD;
+    const points = typeof target[0] === 'number' ? [target] : target;
+    const graph = ctx.graph();
+    const pad = 0.000001;
+    for (const point of points) {
+      const extent = new iD.geoExtent([point[0] - pad, point[1] - pad], [point[0] + pad, point[1] + pad]);
+      const relations = ctx
+        .history()
+        .intersects(extent)
+        .filter((e) => e.type === 'relation' && e.tags && e.tags.type === 'multipolygon' && e.tags.building && e.tags.building !== 'no');
+      for (const relation of relations) {
+        const outers = (relation.members || []).filter((m) => m.type === 'way' && m.role === 'outer');
+        if (outers.length !== 1) continue;
+        const way = graph.hasEntity(outers[0].id);
+        if (!way || !way.isClosed()) continue;
+        try {
+          const ring = graph.childNodes(way).map((n) => n.loc);
+          if (ring.length >= 4 && ringContains(ring, point)) return { way, ring, relation };
+        } catch (err) {
+          console.warn('[building-picker] skipped relation with missing nodes', relation.id);
+        }
+      }
+    }
+    return null;
+  }
+
   function findExistingBuilding(ctx, target) {
     return findExistingWay(ctx, target, (tags) => Boolean(tags.building) && tags.building !== 'no');
   }
@@ -1234,10 +1262,16 @@
    * update: an existing outline has the same shape. container: the footprint lies
    * inside a bigger building and becomes a part of it. create: a new building.
    */
-  function classify(ctx, loc, primary, forceNew) {
+  function classify(ctx, loc, primary, forceNew, withRelations = false) {
     if (forceNew) return { kind: 'create' };
-    const found = findExistingBuilding(ctx, representativePoints(primary, loc));
+    const points = representativePoints(primary, loc);
+    const found = findExistingBuilding(ctx, points) || (withRelations ? findExistingRelation(ctx, points) : null);
     if (!found) return { kind: 'create' };
+    const result = classifyFound(primary, found);
+    return found.relation && result.outline ? { ...result, relation: found.relation } : result;
+  }
+
+  function classifyFound(primary, found) {
     // A building that only touches the footprint at a corner is another building.
     const existing = { ring: found.ring };
     if (!insideRing(primary, found.ring) && !insideRing(existing, primary.ring)) return { kind: 'create' };
@@ -2393,13 +2427,13 @@
     };
 
     const probe = virtualItem('outline', outlineRing, top, 'A101');
-    const found = classify(ctx, s.loc, probe, false);
+    const found = classify(ctx, s.loc, probe, false, true);
     if (found.outline) {
       const ring = ctx.graph().childNodes(found.outline).map((node) => node.loc);
       const olds = partsInside(ctx, found.outline);
       const options = [
-        { value: 'update', label: `Update its outline${olds.length ? ` (it has ${olds.length} part${olds.length === 1 ? '' : 's'})` : ''}`, enabled: found.kind !== 'create' && !holes.length, reason: holes.length ? 'Not for an outline with a hole.' : '' },
-        { value: 'parts', label: 'Add the selection to it as parts', enabled: found.kind === 'container' && !s.flat && !holes.length, reason: holes.length ? 'Not for an outline with a hole.' : found.kind !== 'container' ? 'Only when the selection lies inside it.' : 'Not with a building without parts.' },
+        { value: 'update', label: `Update its outline${olds.length ? ` (it has ${olds.length} part${olds.length === 1 ? '' : 's'})` : ''}`, enabled: found.kind !== 'create' && (!found.relation || holes.length > 0), reason: found.relation && !holes.length ? 'It is a multipolygon and the new outline has no hole.' : '' },
+        { value: 'parts', label: 'Add the selection to it as parts', enabled: found.kind === 'container' && !s.flat && !holes.length && !found.relation, reason: holes.length || found.relation ? 'Not for a building with a hole.' : found.kind !== 'container' ? 'Only when the selection lies inside it.' : 'Not with a building without parts.' },
         { value: 'create', label: 'Ignore it and create a new building', enabled: true, reason: '' },
         { value: 'tags', label: 'Only set its address and name, keep its shape', enabled: Object.keys(outlineBase).some((key) => FILL_KEYS.includes(key)), reason: 'The cadastre has no address for it.' },
       ];
@@ -2414,6 +2448,7 @@
       building.existing = {
         kind: found.kind,
         way: found.outline,
+        relation: found.relation || null,
         ring,
         olds,
         action,
@@ -2529,6 +2564,87 @@
     return { id: relation.id, parts: added };
   }
 
+  /**
+   * An existing building takes an outline with holes. Its outer way is kept (same id and
+   * nodes where they still match) and the building tags move to a multipolygon relation,
+   * which is the existing relation when the building already was one. Old inner ways are
+   * replaced by the new ones. A ground part is added as a relation on the same ways.
+   */
+  function updateMultipolygonBuilding(ctx, building) {
+    const iD = (ctx && ctx.lib) || window.iD;
+    const existing = building.existing;
+    const before = ctx.graph();
+    const outerId = existing.way.id;
+    const relationId = existing.relation ? existing.relation.id : null;
+    const outerWay = before.entity(outerId);
+    const oldRelation = relationId ? before.entity(relationId) : null;
+    const oldInners = oldRelation ? oldRelation.members.filter((m) => m.type === 'way' && m.role === 'inner').map((m) => m.id) : [];
+    const olds = existing.removeParts ? partsInside(ctx, outerWay) : [];
+    const oldGrounds = existing.removeParts
+      ? before.parentRelations(outerWay).filter((r) => r.id !== relationId && r.tags && r.tags['building:part'])
+      : [];
+
+    const replace = replaceGeometryAction(ctx, outerWay, { ring: building.outline.ring, props: {} }, true, null, [
+      ...olds.map((part) => part.id),
+      ...oldInners,
+    ]);
+    if (!replace) return null;
+    ctx.perform(
+      replace,
+      ...oldGrounds.map((r) => iD.actionDeleteRelation(r.id)),
+      ...olds.map((part) => iD.actionDeleteWay(part.id)),
+      ...oldInners.filter((id) => ctx.graph().hasEntity(id)).map((id) => iD.actionDeleteWay(id)),
+      'Update building outline from Rio buildings service',
+    );
+
+    const holes = building.outline.holes;
+    const parts = building.flat ? [] : building.parts.filter((part) => !isMappedPart(ctx, part.item));
+    const snapper = createSnapper(ctx, [...holes, ...parts.map((part) => part.ring)], { include: [outerId] });
+    const inners = holes.map((ring) => newBuildingActions(ctx, { ring }, {}, snapper));
+    if (inners.some((inner) => !inner)) return null;
+    const members = [
+      { id: outerId, type: 'way', role: 'outer' },
+      ...inners.map((inner) => ({ id: inner.wayId, type: 'way', role: 'inner' })),
+    ];
+    const current = ctx.graph();
+    const baseTags = oldRelation ? current.entity(relationId).tags : current.entity(outerId).tags;
+    const tags = { ...baseTags };
+    const wanted = building.outline.tags;
+    if (wanted.height) {
+      const height = Number(tags.height);
+      if (building.flat || !Number.isFinite(height) || height < Number(wanted.height)) tags.height = wanted.height;
+    }
+    Object.assign(tags, fillMissing(tags, wanted).tags, { type: 'multipolygon' });
+
+    const actions = [...inners.flatMap((inner) => inner.actions)];
+    let relation = oldRelation;
+    if (oldRelation) {
+      actions.push((g) => g.replace(g.entity(relationId).update({ members, tags })));
+    } else {
+      relation = new iD.osmRelation({ tags, members });
+      actions.push(iD.actionAddEntity(relation));
+      actions.push((g) => g.replace(g.entity(outerId).update({ tags: {} })));
+    }
+    const hasGround = current.parentRelations(current.entity(outerId)).some((r) => r.tags && r.tags['building:part']);
+    let added = 0;
+    if (building.ground && !building.flat && !hasGround && !hasPartsInside(ctx, current.entity(outerId), building.outline.ring)) {
+      actions.push(iD.actionAddEntity(new iD.osmRelation({ tags: { type: 'multipolygon', ...building.ground.tags }, members })));
+      added++;
+    }
+    parts.forEach((part) => {
+      const built = newBuildingActions(ctx, { ring: part.ring }, part.tags, snapper);
+      if (!built) return;
+      actions.push(...built.actions);
+      added++;
+    });
+    ctx.perform(...snapper.nodeActions(), ...actions, ...snapper.insertActions(), 'Set building tags from Rio buildings service');
+    const height = tags.height ? `, ${tags.height} m` : '';
+    return {
+      id: relation.id,
+      text: `Updated the building with ${holes.length} hole(s)${height}${added ? ` and ${added} part(s)` : ''}${olds.length ? `, removed ${olds.length} old part(s)` : ''}.`,
+    };
+  }
+
   /** Runs one building of the plan against the editor. */
   function composeExecute(ctx, building) {
     const iD = (ctx && ctx.lib) || window.iD;
@@ -2538,8 +2654,9 @@
     if (building.ground) tagMap.set(building.ground.item.key, building.ground.tags);
 
     if (action === 'tags') {
-      const result = applyTagsOnly(ctx, existing.way.id, building.outline.tags);
-      return { id: existing.way.id, text: tagsOnlyText(result) };
+      const tagId = existing.relation ? existing.relation.id : existing.way.id;
+      const result = applyTagsOnly(ctx, tagId, building.outline.tags);
+      return { id: tagId, text: tagsOnlyText(result) };
     }
 
     if (action === 'parts') {
@@ -2570,6 +2687,11 @@
 
     let outlineId;
     let removed = 0;
+    if (action === 'update' && building.outline.holes && building.outline.holes.length) {
+      const made = updateMultipolygonBuilding(ctx, building);
+      if (!made) return { id: null, text: 'Footprint has too few points.' };
+      return { id: made.id, text: made.text };
+    }
     if (action === 'update') {
       const olds = existing.removeParts ? partsInside(ctx, existing.way) : [];
       const replace = replaceGeometryAction(ctx, existing.way, { ring: building.outline.ring, props: {} }, true, null, olds.map((part) => part.id));
@@ -3058,7 +3180,7 @@
         );
       });
       panel.appendChild(grid);
-      const taken = withAddress.existing && withAddress.existing.way ? withAddress.existing.way.tags : null;
+      const taken = withAddress.existing && withAddress.existing.way ? (withAddress.existing.relation || withAddress.existing.way).tags : null;
       if (taken) {
         const clash = Object.entries(withAddress.outline.tags).filter(([key, value]) => FILL_KEYS.includes(key) && taken[key] && taken[key] !== value).map(([key]) => key);
         if (clash.length) panel.appendChild(make('div', { color: '#ffb340', fontSize: '12px' }, `The building here already has a different ${clash.join(', ')}. It is kept.`));
@@ -3280,6 +3402,8 @@
       addAsTwoBuildings,
       ringUnion,
       unionShape,
+      findExistingRelation,
+      updateMultipolygonBuilding,
       createMultipolygonBuilding,
       addAsGroup,
       compose,
