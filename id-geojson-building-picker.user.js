@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         iD building picker (Rio edificacoes)
 // @namespace    id-geojson-building-picker
-// @version      0.13.1
+// @version      0.13.2
 // @updateURL    https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @downloadURL  https://gist.githubusercontent.com/rodrigost23/fd2685f5111f64d69dcfc4d0dfa3de62/raw/id-geojson-building-picker.user.js
 // @description  Hold Alt over a building in iD or Rapid to preview its footprint from the Rio de Janeiro buildings service, then click to add it. A footprint inside an existing building becomes a building:part of it, tiers on top become parts, and new vertices connect to nodes and edges already there. Alt+Ctrl+click always creates a new building. Address, building levels and name come from the Rio cadastre and are filled by default, and every edit is credited to IPP in the object tag source and in the changeset source. Alt+Shift+click only updates the address and name of the building already mapped there. Alt+right click opens a panel (Alt+click on a footprint then changes its state) to choose the footprints, merge bases and roof pieces, and decide what happens to a building already mapped there.
@@ -16,7 +16,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '0.13.1';
+  const VERSION = '0.13.2';
 
   const CONFIG = {
     /** Modifier that must be held while clicking: altKey, ctrlKey, shiftKey or metaKey. */
@@ -197,6 +197,8 @@
       lib: {
         osmNode: rapid.osmNode,
         osmWay: rapid.osmWay,
+        osmRelation: rapid.osmRelation,
+        actionDeleteRelation: rapid.actionDeleteRelation,
         actionAddEntity: rapid.actionAddEntity,
         actionDeleteWay: rapid.actionDeleteWay,
         geoExtent: Extent,
@@ -2687,6 +2689,10 @@
 
     let outlineId;
     let removed = 0;
+    const needsRelations = Boolean(building.outline.holes && building.outline.holes.length) && action !== 'tags';
+    if (needsRelations && (!iD.osmRelation || !iD.actionDeleteRelation)) {
+      return { id: null, text: 'This editor does not give the script access to relations, so a building with a hole cannot be made. Nothing changed.' };
+    }
     if (action === 'update' && building.outline.holes && building.outline.holes.length) {
       const made = updateMultipolygonBuilding(ctx, building);
       if (!made) return { id: null, text: 'Footprint has too few points.' };
