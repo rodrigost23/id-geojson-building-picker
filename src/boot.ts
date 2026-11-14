@@ -1,4 +1,4 @@
-import { composeOnKey } from './compose/draw.js';
+import { composeOnKey, composeOnPointer } from './compose/draw.js';
 import { composePlace } from './compose/panel.js';
 import { CONFIG, VERSION } from './config.js';
 import { getContext, installContextHook } from './editor/context.js';
@@ -11,6 +11,8 @@ import { hidePreview, onKey, updateHover } from './gestures/preview.js';
 installContextHook();
 
 function start() {
+  // First, so that the round apply button stops its events before anything else on the page sees them.
+  ['pointermove', 'pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click'].forEach((type) => document.addEventListener(type, composeOnPointer as EventListener, true));
   document.addEventListener('contextmenu', onContextMenu, true);
   document.addEventListener('pointermove', updateHover, true);
   document.addEventListener('keydown', onKey, true);

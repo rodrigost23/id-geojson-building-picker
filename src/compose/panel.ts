@@ -507,7 +507,7 @@ function composeShortcutRow(plan: Plan | null, show: (plan: Plan | null) => void
 }
 
 /** The text of the apply button: what it will do with the choices as they are now. */
-function composeApplyLabel(plan: Plan) {
+export function composeApplyLabel(plan: Plan) {
   if (plan.buildings.every((building) => building.existing && building.existing.action === 'tags')) return 'Add address, keep shape';
   const count = plan.buildings.length;
   return `Apply ${count} building${count === 1 ? '' : 's'}`;

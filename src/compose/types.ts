@@ -154,6 +154,10 @@ export interface ComposeState {
   addressChoice: Map<string, string>;
   plan: Plan | null;
   focus: string | null;
+  /** The round apply button drawn on the map, by the position of its centre on the screen, or null when none is drawn. */
+  apply: { x: number; y: number; radius: number } | null;
+  /** Whether the cursor is over that button. */
+  applyHover: boolean;
   panel: HTMLElement | null;
   svg: SVGSVGElement | null;
   frame: number;

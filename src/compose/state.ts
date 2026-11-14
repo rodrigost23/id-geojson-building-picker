@@ -55,6 +55,8 @@ export const compose: ComposeState = {
   addressChoice: new Map(),
   plan: null,
   focus: null,
+  apply: null,
+  applyHover: false,
   panel: null,
   svg: null,
   frame: 0,

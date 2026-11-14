@@ -1,12 +1,12 @@
 import { composeCanReshape, composeChildren, composeContribution, composeIsBase, composeLosses, composePartState, composeSetBase, composeSetPart, composeUnsplit } from './choices.js';
 import { composeApply, composeClose } from './execute.js';
-import { composeHeightLabel, composeHighlightRow, composeRefresh, css } from './panel.js';
+import { composeApplyLabel, composeHeightLabel, composeHighlightRow, composeRefresh, css } from './panel.js';
 import { BUILDING_COLORS, buildingColor, buildingName, compose } from './state.js';
 import { describe } from '../data/candidates.js';
 import { getContext } from '../editor/context.js';
 import { toast } from '../editor/toast.js';
 import { ringContains } from '../geometry/local.js';
-import { mapNodeOf, swallow } from '../gestures/events.js';
+import { mapNodeOf, overMap, swallow } from '../gestures/events.js';
 import { SVG_NS } from '../gestures/preview.js';
 import type { Candidate, EditorContext, OsmEntity, Ring } from '../types.js';
 
@@ -19,6 +19,8 @@ export function composeDraw() {
   if (!ctx || !compose.svg) return;
   if (!compose.open) {
     compose.svg.style.display = 'none';
+    compose.apply = null;
+    compose.applyHover = false;
     return;
   }
   const mapNode = mapNodeOf(ctx);
@@ -81,10 +83,12 @@ export function composeDraw() {
     text(x, low - 8, content);
   };
   /** A small label in the color of the building, at its top left corner, so the colors need no legend. */
+  const cornerOf = (ring: Ring) => screen(ring.slice(0, -1)).sort((a, b) => a[1] - b[1] || a[0] - b[0])[0];
+  const pillWidth = (number: number) => buildingName(number, true).length * 6.6 + 12;
   const pill = (ring: Ring, number: number) => {
-    const corner = screen(ring.slice(0, -1)).sort((a, b) => a[1] - b[1] || a[0] - b[0])[0];
+    const corner = cornerOf(ring);
     const name = buildingName(number, true);
-    const width = name.length * 6.6 + 12;
+    const width = pillWidth(number);
     const x = corner[0] + 4;
     const y = corner[1] + 4;
     const box = document.createElementNS(SVG_NS, 'rect');
@@ -159,6 +163,38 @@ export function composeDraw() {
   const focusedGroup = compose.groups.find((group) => group.id === compose.focus);
   const focusRing = focusedItem ? composeContribution(focusedItem, composeLosses()) : focusedGroup ? focusedGroup.ring : null;
   if (focusRing) polygon(focusRing, '#ffffff', 3.5, 0.06);
+
+  // The round apply button sits next to the label of the main building, so it is where the eye already is.
+  compose.apply = null;
+  const main = plan && (plan.buildings.find((building) => building.number === 1) || plan.buildings[0]);
+  if (plan && main) {
+    const radius = 12;
+    const corner = cornerOf(main.outline.ring);
+    const tagsOnly = main.existing && main.existing.action === 'tags';
+    const wanted = corner[0] + 4 + (tagsOnly ? 0 : pillWidth(main.number) + 6) + radius;
+    const x = Math.min(Math.max(wanted, radius + 4), rect.width - radius - 4);
+    const y = Math.min(Math.max(corner[1] + 12, radius + 4), rect.height - radius - 4);
+    compose.apply = { x: rect.left + x, y: rect.top + y, radius };
+    const hover = compose.applyHover;
+    const disc = document.createElementNS(SVG_NS, 'circle');
+    disc.setAttribute('cx', x.toFixed(1));
+    disc.setAttribute('cy', y.toFixed(1));
+    disc.setAttribute('r', String(hover ? radius + 2 : radius));
+    disc.setAttribute('fill', plan.ok ? '#30d158' : BUILDING_COLORS['0']);
+    disc.setAttribute('fill-opacity', plan.ok ? '1' : '0.75');
+    disc.setAttribute('stroke', '#0b0e12');
+    disc.setAttribute('stroke-width', '2');
+    svg.appendChild(disc);
+    const tick = document.createElementNS(SVG_NS, 'path');
+    tick.setAttribute('d', `M${(x - 5).toFixed(1)} ${(y + 0.5).toFixed(1)}L${(x - 1.5).toFixed(1)} ${(y + 4).toFixed(1)}L${(x + 5).toFixed(1)} ${(y - 3.5).toFixed(1)}`);
+    tick.setAttribute('fill', 'none');
+    tick.setAttribute('stroke', '#04121f');
+    tick.setAttribute('stroke-width', '2.6');
+    tick.setAttribute('stroke-linecap', 'round');
+    tick.setAttribute('stroke-linejoin', 'round');
+    svg.appendChild(tick);
+    if (hover) text(x + radius + 8, y + 4, plan.ok ? composeApplyLabel(plan) : plan.notes[0] || 'Nothing to apply', 'start');
+  }
   compose.frame = requestAnimationFrame(composeDraw);
 }
 
@@ -254,4 +290,36 @@ export function composeToggleAt(ctx: EditorContext, event: MouseEvent) {
   step.run();
   toast(step.text);
   if (!step.blocked) composeRefresh();
+}
+
+/** Whether a point of the screen is on the round apply button of the map. */
+export function composeApplyHit(clientX: number, clientY: number) {
+  const spot = compose.apply;
+  return Boolean(compose.open && spot && Math.hypot(clientX - spot.x, clientY - spot.y) <= spot.radius + 3);
+}
+
+/**
+ * The round apply button on the map. Every pointer event that starts on it is stopped here, before the editor sees
+ * it, so pressing it never selects or deselects what lies under it. A click on it applies the plan.
+ */
+export function composeOnPointer(event: MouseEvent) {
+  if (!compose.open) return;
+  const ctx = getContext();
+  if (!ctx) return;
+  const onPanel = event.target instanceof Node && Boolean(compose.panel && compose.panel.contains(event.target));
+  const over = !onPanel && overMap(ctx, event.target) && composeApplyHit(event.clientX, event.clientY);
+  if (event.type === 'pointermove') {
+    if (over !== compose.applyHover) {
+      compose.applyHover = over;
+      document.documentElement.classList.toggle('building-picker-toggle', over);
+    }
+    return;
+  }
+  if (!over || event.button !== 0) return;
+  event.stopImmediatePropagation();
+  event.preventDefault();
+  if (event.type !== 'click') return;
+  const plan = compose.plan;
+  if (plan && plan.ok) composeApply(ctx);
+  else toast((plan && plan.notes[0]) || 'Nothing to apply yet.');
 }
