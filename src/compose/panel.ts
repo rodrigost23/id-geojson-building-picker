@@ -1,34 +1,46 @@
+import { composeCanReshape, composeChildren, composeLosses, composeOwners, composePartState, composeSetBase, composeSetPart, composeSplit, composeToggle, composeUnsplit } from './choices.js';
+import type { Losses } from './choices.js';
 import { composeDraw } from './draw.js';
 import { composeClose } from './execute.js';
-import { composePlan, composeTogglePromoted } from './plan.js';
+import { composePlan } from './plan.js';
 import { composePlanFor, composeShortcutApply, composeSummary, shortcutState } from './shortcuts.js';
 import type { ShortcutKind } from './shortcuts.js';
-import { STATE_COLORS, compose } from './state.js';
+import { BUILDING_COLORS, buildingColor, buildingName, compose } from './state.js';
 import { CONFIG, VERSION } from '../config.js';
-import { houseNumberOf, partUse } from '../data/candidates.js';
 import { getContext } from '../editor/context.js';
 import { toast } from '../editor/toast.js';
 import { ringArea } from '../geometry/local.js';
-import { ringDifference } from '../geometry/rings.js';
 import { mapNodeOf } from '../gestures/events.js';
 import { SVG_NS } from '../gestures/preview.js';
 import { FILL_KEYS } from '../osm/address-tags.js';
 import { heightValue } from '../osm/tags.js';
 import type { Candidate, Ring, Tags } from '../types.js';
-import type { AddressRecord, BaseEntry, ExistingPlan, Plan } from './types.js';
+import type { AddressRecord, ExistingPlan, Plan } from './types.js';
 
 // Panel. Every style goes through element.style, which a page policy on inline style
 // elements does not block. The panel has three parts: the title, a body that scrolls (presets,
 // footprints, options, address) and a footer that never scrolls (what will happen, and Apply).
+//
+// The color is the building, on the map and here: blue is the main building, green the first one split off, then
+// pink and yellow. Grey is not mapped and red is cut out of an outline.
 
-/** The colors of the panel. Footprint states use STATE_COLORS, the same as the map overlay. */
+/** The colors of the panel. */
 const INK = { slab: '#171b21', row: '#20262e', rowHigh: '#2a323d', line: '#333c48', text: '#e8ecf1', muted: '#9aa5b3', warn: '#ffb340' };
 
-export type FootprintState = 'in' | 'own' | 'out';
+/** What a footprint is in: not mapped, a building by its number, or cut out of an outline. */
+type Tone = number | 'cut';
 
-const TINT: Record<FootprintState, string> = { in: 'rgba(77,163,255,0.22)', own: 'rgba(47,211,160,0.22)', out: 'rgba(142,152,166,0.2)' };
+const TONE_BACKGROUND: Record<string, string> = {
+  '0': 'rgba(142,152,166,0.2)',
+  '1': 'rgba(77,163,255,0.22)',
+  '2': 'rgba(47,211,160,0.22)',
+  '3': 'rgba(255,159,208,0.22)',
+  '4': 'rgba(230,211,79,0.22)',
+  cut: 'rgba(255,69,58,0.2)',
+};
 
-const STATE_NAMES: Record<FootprintState, string> = { in: 'In the building', own: 'Own building', out: 'Leave out' };
+const toneColor = (tone: Tone) => (tone === 'cut' ? BUILDING_COLORS.cut : tone === 0 ? BUILDING_COLORS['0'] : buildingColor(tone));
+const toneBackground = (tone: Tone) => TONE_BACKGROUND[tone === 'cut' ? 'cut' : String(Math.min(tone, 4))];
 
 export const PANEL_STYLE = {
   position: 'fixed',
@@ -54,8 +66,8 @@ function composeSignature() {
   const entries = (map: Map<string, unknown>) => [...map.entries()].map(([key, value]) => `${key}=${String(value)}`).sort().join(',');
   const keys = (set: Set<string>) => [...set].sort().join(',');
   return [
-    entries(compose.mode), keys(compose.include), keys(compose.split), keys(compose.cut), keys(compose.promoted),
-    compose.flat, compose.tags, compose.unionBases, compose.unionHeight, entries(compose.groupOn), entries(compose.groupHeight),
+    entries(compose.mode), keys(compose.include), keys(compose.touched), keys(compose.split), keys(compose.cut),
+    compose.flat, compose.tags, compose.keepHoles, compose.unionBases, compose.unionHeight, entries(compose.groupOn), entries(compose.groupHeight),
     compose.existingAction, compose.removeParts, JSON.stringify(compose.fields),
   ].join('|');
 }
@@ -156,14 +168,15 @@ export function composeAddressLine(tags: Tags): string {
  * instead of one row each. With `value` set it is a plain choice among several, without the dot.
  */
 export function composeChip(label: string, pressed: boolean, onClick: () => void, options: { disabled?: boolean; title?: string; value?: boolean } = {}) {
+  const blue = buildingColor(1);
   const chip = make('button', {
     display: 'inline-flex',
     alignItems: 'center',
     gap: '5px',
     padding: options.value ? '3px 9px' : '3px 10px',
-    border: `1px solid ${pressed ? STATE_COLORS.in : INK.line}`,
+    border: `1px solid ${pressed ? blue : INK.line}`,
     borderRadius: '999px',
-    background: pressed ? TINT.in : 'transparent',
+    background: pressed ? toneBackground(1) : 'transparent',
     color: pressed ? INK.text : INK.muted,
     font: '12px system-ui, sans-serif',
     cursor: options.disabled ? 'not-allowed' : 'pointer',
@@ -171,7 +184,7 @@ export function composeChip(label: string, pressed: boolean, onClick: () => void
     textAlign: 'left',
   });
   if (!options.value) {
-    chip.appendChild(make('span', { flex: 'none', width: '8px', height: '8px', borderRadius: '50%', boxSizing: 'border-box', border: `1.5px solid ${pressed ? STATE_COLORS.in : INK.muted}`, background: pressed ? STATE_COLORS.in : 'transparent' }));
+    chip.appendChild(make('span', { flex: 'none', width: '8px', height: '8px', borderRadius: '50%', boxSizing: 'border-box', border: `1.5px solid ${pressed ? blue : INK.muted}`, background: pressed ? blue : 'transparent' }));
   }
   chip.appendChild(make('span', null, label));
   chip.setAttribute('aria-pressed', String(pressed));
@@ -181,13 +194,13 @@ export function composeChip(label: string, pressed: boolean, onClick: () => void
   return chip;
 }
 
-/** A quiet text button, for a secondary action inside a row. */
+/** A quiet text button, for a secondary action in a line. */
 export function composeLink(label: string, title: string, onClick: (event: Event) => void, state: { active?: boolean; disabled?: boolean } = {}) {
   const button = make('button', {
     padding: '0',
     border: '0',
     background: 'none',
-    color: STATE_COLORS.in,
+    color: buildingColor(1),
     textDecoration: 'underline',
     cursor: state.disabled ? 'default' : 'pointer',
     opacity: state.disabled ? '0.45' : '1',
@@ -200,37 +213,16 @@ export function composeLink(label: string, title: string, onClick: (event: Event
   return button;
 }
 
-/** A small square button with one symbol, for a secondary action in a row that has no room for a word. */
-function composeIconButton(symbol: string, title: string, onClick: (event: Event) => void) {
-  const button = make('button', {
-    flex: 'none',
-    width: '22px',
-    height: '22px',
-    padding: '0',
-    border: `1px solid ${INK.line}`,
-    borderRadius: '5px',
-    background: 'transparent',
-    color: STATE_COLORS.in,
-    font: '13px system-ui, sans-serif',
-    cursor: 'pointer',
-  }, symbol);
-  button.title = title;
-  button.setAttribute('aria-label', title);
-  button.addEventListener('click', onClick);
-  return button;
-}
-
-const THUMB_FILL = { in: 'rgba(77,163,255,0.28)', own: 'rgba(47,211,160,0.28)', out: 'rgba(142,152,166,0.10)' };
-
 /**
- * A small drawing of a footprint in the look of its state: solid blue in the building, solid green
- * for a building of its own, dashed grey when left out. Holes are cut out of the shape.
+ * A small drawing of a footprint in the color of its building: solid, with a light fill. A footprint that is not
+ * mapped is dashed grey. Holes are cut out of the shape.
  */
-export function composeThumb(outer: Ring, holes: Ring[], state: FootprintState, width = 34, height = 26): SVGSVGElement {
+export function composeThumb(outer: Ring, holes: Ring[], tone: Tone, width = 34, height = 26): SVGSVGElement {
   const svg = document.createElementNS(SVG_NS, 'svg');
   svg.setAttribute('width', String(width));
   svg.setAttribute('height', String(height));
   svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+  svg.setAttribute('aria-hidden', 'true');
   svg.style.flex = 'none';
   const open = outer.slice(0, -1);
   if (open.length < 3) return svg;
@@ -248,52 +240,81 @@ export function composeThumb(outer: Ring, holes: Ring[], state: FootprintState, 
   const offsetY = (height - spanY * scale) / 2;
   const path = (ring: Ring) =>
     `M${ring.slice(0, -1).map((p) => `${(offsetX + (p[0] * stretch - x0) * scale).toFixed(1)},${(offsetY + (y1 - p[1]) * scale).toFixed(1)}`).join('L')}Z`;
+  const out = tone === 0;
   const shape = document.createElementNS(SVG_NS, 'path');
   shape.setAttribute('d', [outer, ...holes].map(path).join(''));
   shape.setAttribute('fill-rule', 'evenodd');
-  shape.setAttribute('fill', THUMB_FILL[state]);
-  shape.setAttribute('stroke', STATE_COLORS[state]);
-  shape.setAttribute('stroke-width', state === 'out' ? '1.2' : '1.8');
+  shape.setAttribute('fill', out ? 'rgba(142,152,166,0.10)' : toneColor(tone));
+  if (!out) shape.setAttribute('fill-opacity', '0.3');
+  shape.setAttribute('stroke', toneColor(tone));
+  shape.setAttribute('stroke-width', '1.6');
   shape.setAttribute('stroke-linejoin', 'round');
-  if (state === 'out') shape.setAttribute('stroke-dasharray', '3 2.5');
+  if (out) shape.setAttribute('stroke-dasharray', '3 2.5');
   svg.appendChild(shape);
   return svg;
 }
 
-/** The icon of a state: one solid block in the building, a block next to an outlined one for its own building, a dashed block when left out. */
-function composeGlyph(state: FootprintState): SVGSVGElement {
+type GlyphKind = 'in' | 'out' | 'cut' | 'split' | 'undo';
+
+/**
+ * The icons. One solid block is in the building, a dashed block is left out, a solid block with a dashed notch is
+ * cut out of the outline, a solid block beside an outlined one is a split, and the arrow takes a split back.
+ */
+function composeGlyph(kind: GlyphKind, color: string): SVGSVGElement {
   const svg = document.createElementNS(SVG_NS, 'svg');
   svg.setAttribute('width', '16');
   svg.setAttribute('height', '14');
   svg.setAttribute('viewBox', '0 0 16 14');
-  const block = (x: number, width: number, fill: string, dash?: string) => {
-    const rect = document.createElementNS(SVG_NS, 'rect');
-    rect.setAttribute('x', String(x));
-    rect.setAttribute('y', '1.5');
-    rect.setAttribute('width', String(width));
-    rect.setAttribute('height', '11');
-    rect.setAttribute('rx', '1.5');
-    rect.setAttribute('fill', fill);
-    rect.setAttribute('stroke', STATE_COLORS[state]);
-    rect.setAttribute('stroke-width', '1.5');
-    if (dash) rect.setAttribute('stroke-dasharray', dash);
-    svg.appendChild(rect);
+  svg.setAttribute('aria-hidden', 'true');
+  const add = (tag: string, attributes: Record<string, string>) => {
+    const node = document.createElementNS(SVG_NS, tag);
+    Object.entries(attributes).forEach(([name, value]) => node.setAttribute(name, value));
+    svg.appendChild(node);
   };
-  if (state === 'in') block(1.5, 13, THUMB_FILL.in);
-  else if (state === 'own') {
-    block(1.5, 6, THUMB_FILL.own);
+  const block = (x: number, width: number, fill: string, dash?: string) =>
+    add('rect', {
+      x: String(x),
+      y: '1.5',
+      width: String(width),
+      height: '11',
+      rx: '1.5',
+      fill,
+      ...(fill !== 'none' ? { 'fill-opacity': '0.35' } : {}),
+      stroke: color,
+      'stroke-width': '1.5',
+      ...(dash ? { 'stroke-dasharray': dash } : {}),
+    });
+  if (kind === 'in') block(1.5, 13, color);
+  else if (kind === 'out') block(1.5, 13, 'none', '2.5 2');
+  else if (kind === 'split') {
+    block(1.5, 6, color);
     block(9, 5.5, 'none');
-  } else block(1.5, 13, 'none', '2.5 2');
+  } else if (kind === 'cut') {
+    const blue = buildingColor(1);
+    add('path', { d: 'M1.5 3 a1.5 1.5 0 0 1 1.5-1.5 H7 V7.5 H14.5 V11 a1.5 1.5 0 0 1-1.5 1.5 H3 a1.5 1.5 0 0 1-1.5-1.5 Z', fill: blue, 'fill-opacity': '0.35', stroke: blue, 'stroke-width': '1.5' });
+    add('rect', { x: '8', y: '1.5', width: '6.5', height: '6', rx: '1', fill: 'none', stroke: color, 'stroke-width': '1.5', 'stroke-dasharray': '2 1.6' });
+  } else {
+    add('path', { d: 'M6 3 2 7l4 4M2 7h8a4 4 0 0 1 0 6', fill: 'none', stroke: color, 'stroke-width': '1.6', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' });
+  }
   return svg;
 }
 
+interface StateOption {
+  state: 'in' | 'out' | 'cut';
+  name: string;
+}
+
+const STATE_TONE: Record<StateOption['state'], Tone> = { in: 1, out: 0, cut: 'cut' };
+
 /** Icon buttons side by side, one per state. The chosen one takes the color of its state. */
-function composeStateButtons(label: string, states: FootprintState[], current: FootprintState, onPick: (state: FootprintState) => void, disabled = false) {
-  const group = make('span', { flex: 'none', display: 'inline-flex', border: `1px solid ${INK.line}`, borderRadius: '6px', overflow: 'hidden', opacity: disabled ? '0.4' : '1' });
+function composeStateButtons(label: string, options: StateOption[], current: StateOption['state'], onPick: (state: StateOption['state']) => void) {
+  const group = make('span', { flex: 'none', display: 'inline-flex', border: `1px solid ${INK.line}`, borderRadius: '6px', overflow: 'hidden' });
   group.setAttribute('role', 'radiogroup');
   group.setAttribute('aria-label', label);
-  states.forEach((state, index) => {
-    const chosen = state === current;
+  options.forEach((option, index) => {
+    const chosen = option.state === current;
+    const tone = STATE_TONE[option.state];
+    const color = toneColor(tone);
     const button = make('button', {
       width: '30px',
       height: '26px',
@@ -302,20 +323,46 @@ function composeStateButtons(label: string, states: FootprintState[], current: F
       padding: '0',
       border: '0',
       borderLeft: index ? `1px solid ${INK.line}` : '0',
-      background: chosen ? TINT[state] : 'transparent',
-      boxShadow: chosen ? `inset 0 -2px 0 ${STATE_COLORS[state]}` : 'none',
-      cursor: disabled ? 'not-allowed' : 'pointer',
+      background: chosen ? toneBackground(tone) : 'transparent',
+      boxShadow: chosen ? `inset 0 -2px 0 ${color}` : 'none',
+      cursor: 'pointer',
     });
-    button.appendChild(composeGlyph(state));
-    button.title = STATE_NAMES[state];
-    button.setAttribute('aria-label', STATE_NAMES[state]);
+    button.appendChild(composeGlyph(option.state, color));
+    button.title = option.name;
+    button.setAttribute('aria-label', option.name);
     button.setAttribute('role', 'radio');
     button.setAttribute('aria-checked', String(chosen));
-    button.disabled = disabled;
-    button.addEventListener('click', () => onPick(state));
+    button.addEventListener('click', () => onPick(option.state));
     group.appendChild(button);
   });
   return group;
+}
+
+/** An action button next to the states: split a part off, or take a split back. Dashed, in the color of the building it leads to. */
+function composeActionButton(kind: 'split' | 'undo', tone: Tone, title: string, onClick: () => void) {
+  const color = toneColor(tone);
+  const button = make('button', {
+    width: '30px',
+    height: '26px',
+    display: 'grid',
+    placeItems: 'center',
+    padding: '0',
+    border: `1px dashed ${color}`,
+    borderRadius: '6px',
+    background: 'transparent',
+    cursor: 'pointer',
+  });
+  button.appendChild(composeGlyph(kind, color));
+  button.title = title;
+  button.setAttribute('aria-label', title);
+  button.addEventListener('mouseenter', () => {
+    button.style.background = 'rgba(255,255,255,0.06)';
+  });
+  button.addEventListener('mouseleave', () => {
+    button.style.background = 'transparent';
+  });
+  button.addEventListener('click', onClick);
+  return button;
 }
 
 /** One block of the panel, told apart from the previous one by a line. */
@@ -332,25 +379,25 @@ function composeSection(panel: HTMLElement, title?: string): HTMLElement {
   return section;
 }
 
-/** A one-line note under a row: a dot in the color of the state, then what the choice does. */
-function composeEffect(text: string, color: string, indent = 42) {
-  const line = make('div', { display: 'flex', gap: '6px', alignItems: 'baseline', color: INK.muted, fontSize: '12px', margin: `-2px 0 0 ${indent}px` });
-  line.append(make('span', { flex: 'none', width: '7px', height: '7px', borderRadius: '50%', background: color }), make('span', { minWidth: '0' }, text));
-  return line;
-}
-
 interface RowSpec {
   focusKey: string;
   thumb: SVGSVGElement;
-  title: string;
+  title: HTMLElement;
   detail: string;
   control: HTMLElement;
-  link?: HTMLElement;
-  nested?: boolean;
+  /** The color of the building the footprint is in, as a stripe on the left. */
+  stripe: string;
+  depth: number;
   quiet?: boolean;
+  tip: string;
+  onCard: () => void;
 }
 
-/** One line for one footprint: its shape, its size, and the buttons for its state. Hovering it highlights it on the map. */
+/**
+ * One card for one footprint: the stripe of its building, its shape, its size, and the buttons for its state.
+ * The card itself is a switch, and hovering it highlights the footprint on the map. A part inside a part is
+ * one level deeper for each level.
+ */
 function composeRow(spec: RowSpec) {
   const resting = spec.quiet ? 'transparent' : INK.row;
   const row = make('div', {
@@ -359,26 +406,26 @@ function composeRow(spec: RowSpec) {
     gap: '8px',
     background: resting,
     border: spec.quiet ? `1px solid ${INK.line}` : '1px solid transparent',
+    borderLeft: `3px solid ${spec.stripe}`,
     borderRadius: '6px',
     padding: spec.quiet ? '3px 8px' : '5px 8px',
     opacity: spec.quiet ? '0.7' : '1',
     position: 'relative',
-    marginLeft: spec.nested ? '16px' : '0',
+    marginLeft: `${spec.depth * 16}px`,
+    cursor: 'pointer',
+    transition: 'background 0.15s',
   });
+  row.title = spec.tip;
   row.setAttribute('data-focus-key', spec.focusKey);
   row.setAttribute('data-rest', resting);
   if (spec.quiet) row.setAttribute('data-quiet', '');
-  if (spec.nested) {
+  if (spec.depth > 0) {
     row.appendChild(make('span', { position: 'absolute', left: '-9px', top: '-4px', height: 'calc(50% + 4px)', width: '9px', boxSizing: 'border-box', borderLeft: `2px solid ${INK.line}`, borderBottom: `2px solid ${INK.line}`, borderBottomLeftRadius: '6px' }));
   }
   const text = make('div', { flex: '1', minWidth: '0', lineHeight: '1.25' });
-  text.append(
-    make('div', { fontWeight: '600' }, spec.title),
-    make('div', { color: INK.muted, fontSize: '12px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }, spec.detail),
-  );
-  row.append(spec.thumb, text);
-  if (spec.link) row.appendChild(spec.link);
-  row.appendChild(spec.control);
+  text.append(spec.title, make('div', { color: INK.muted, fontSize: '12px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }, spec.detail));
+  row.append(spec.thumb, text, make('span', { flex: 'none', display: 'inline-flex', alignItems: 'center', gap: '4px' }));
+  (row.lastElementChild as HTMLElement).appendChild(spec.control);
   row.addEventListener('mouseenter', () => {
     compose.focus = spec.focusKey;
     row.style.background = INK.rowHigh;
@@ -388,6 +435,11 @@ function composeRow(spec: RowSpec) {
     compose.focus = null;
     row.style.background = resting;
     if (spec.quiet) row.style.opacity = '0.7';
+  });
+  // The buttons inside the card do their own thing: only the rest of the card is the switch.
+  row.addEventListener('click', (event) => {
+    if (event.target instanceof Element && event.target.closest('button')) return;
+    spec.onCard();
   });
   return row;
 }
@@ -459,141 +511,164 @@ function composeApplyLabel(plan: Plan) {
   return `Apply ${count} building${count === 1 ? '' : 's'}`;
 }
 
-/** What will happen, in plain words, one block per building. It lives in the footer, so it is always in view. */
+/**
+ * What will happen, in plain words, one line for each building, in its color. It lives in the footer, so it is always
+ * in view, and so do the warnings that stop Apply.
+ */
 function composeOutcome(plan: Plan | null) {
   const box = make('div', { display: 'flex', flexDirection: 'column', gap: '5px' });
   if (!plan || !plan.buildings.length) {
-    box.appendChild(make('div', { color: INK.muted }, plan && plan.notes[0] ? plan.notes[0] : 'Nothing to map. Choose at least one footprint.'));
-    return box;
+    if (!plan || !plan.notes.length) box.appendChild(make('div', null, 'Nothing to map. Put a footprint in the building.'));
+  } else {
+    plan.buildings.slice(0, 4).forEach((building) => {
+      const tagsOnly = Boolean(building.existing && building.existing.action === 'tags');
+      const shape = tagsOnly && building.existing ? building.existing.ring : building.outline.ring;
+      const holes = tagsOnly ? [] : building.outline.holes || [];
+      const area = Math.round(ringArea(shape) - holes.reduce((sum, hole) => sum + ringArea(hole), 0));
+      const height = building.outline.tags.height;
+      const partCount = building.flat ? 0 : building.parts.length;
+      const bits = [
+        `${area} m²`,
+        height ? `${height} m` : 'no height',
+        partCount ? `${partCount} part${partCount === 1 ? '' : 's'}` : 'no parts',
+        ...(holes.length ? [holes.length === 1 ? '1 hole' : `${holes.length} holes`] : []),
+      ];
+      const address = composeAddressLine(building.outline.tags);
+      const item = make('div', { display: 'flex', gap: '8px', alignItems: 'center' });
+      const text = make('div', { minWidth: '0' });
+      const line = make('div');
+      if (tagsOnly) {
+        line.textContent = 'Existing building, shape unchanged';
+      } else {
+        line.append(make('b', { color: buildingColor(building.number) }, buildingName(building.number)), ` · ${bits.join(' · ')}`);
+      }
+      text.appendChild(line);
+      if (address) text.appendChild(make('div', { color: INK.muted, fontSize: '12px' }, address));
+      item.append(composeThumb(shape, holes, tagsOnly ? 1 : building.number, 30, 22), text);
+      box.appendChild(item);
+    });
+    if (plan.buildings.length > 4) box.appendChild(make('div', { color: INK.muted, fontSize: '12px' }, `+ ${plan.buildings.length - 4} more`));
   }
-  plan.buildings.slice(0, 2).forEach((building, index) => {
-    const tagsOnly = Boolean(building.existing && building.existing.action === 'tags');
-    const shape = tagsOnly && building.existing ? building.existing.ring : building.outline.ring;
-    const holes = tagsOnly ? [] : building.outline.holes || [];
-    const area = Math.round(ringArea(shape) - holes.reduce((sum, hole) => sum + ringArea(hole), 0));
-    const height = building.outline.tags.height;
-    const partCount = building.parts.length + (building.ground ? 1 : 0);
-    const line = tagsOnly
-      ? 'Existing building, shape unchanged'
-      : `${plan.buildings.length > 1 ? `Building ${index + 1} · ` : ''}${area} m² · ${height ? `${height} m` : 'no height'} · ${building.flat || !partCount ? 'no parts' : `${partCount} part${partCount === 1 ? '' : 's'}`}`;
-    const address = composeAddressLine(building.outline.tags);
-    const item = make('div', { display: 'flex', gap: '8px', alignItems: 'center' });
-    const text = make('div', { minWidth: '0' });
-    text.appendChild(make('div', null, line));
-    if (address) text.appendChild(make('div', { color: INK.muted, fontSize: '12px' }, address));
-    item.append(composeThumb(shape, holes, tagsOnly || building.main ? 'in' : 'own', 30, 22), text);
-    box.appendChild(item);
-  });
-  if (plan.buildings.length > 2) box.appendChild(make('div', { color: INK.muted, fontSize: '12px' }, `+ ${plan.buildings.length - 2} more`));
+  (plan ? plan.notes : []).forEach((note) => box.appendChild(make('div', { color: INK.warn, fontSize: '12px' }, note)));
   return box;
 }
 
-const modeState = (mode: string): FootprintState => (mode === 'in' ? 'in' : mode === 'apart' ? 'own' : 'out');
-const stateMode = (state: FootprintState) => (state === 'in' ? 'in' : state === 'own' ? 'apart' : 'ignore');
-const ALL_STATES: FootprintState[] = ['in', 'own', 'out'];
-
-/** One base on one line, then the footprints standing on it, each on a line. Parts of a left-out base are not listed. */
-function composeBaseRows(section: HTMLElement, entry: BaseEntry, where: string, isRoot: boolean) {
-  const mode = compose.mode.get(entry.item.key) ?? 'ignore';
-  const state = modeState(mode);
-  const left = mode === 'ignore';
-  const usual: FootprintState = isRoot ? 'in' : 'out';
-  const house = houseNumberOf(entry.item);
-  const named = state !== usual ? ` · ${STATE_NAMES[state].toLowerCase()}` : '';
-  const hidden = left && entry.parts.length ? `, ${entry.parts.length} part${entry.parts.length === 1 ? '' : 's'}` : '';
-  const link = entry.promoted
-    ? composeIconButton('↓', 'Use as part again: this footprint is mapped as a building of its own.', () => {
-        composeTogglePromoted(entry.item.key);
-        composeRefresh();
-      })
-    : undefined;
-  section.appendChild(
-    composeRow({
-      focusKey: entry.item.key,
-      thumb: composeThumb(entry.item.ring, [], state),
-      title: `${composeHeightLabel(entry.item)}, ${Math.round(entry.item.area)} m²`,
-      detail: `${entry.item.code}${house ? `, no. ${house}` : ''}${where ? `, ${where}` : ''}${hidden}${named}`,
-      control: composeStateButtons(`Footprint ${composeHeightLabel(entry.item)}`, ALL_STATES, state, (picked) => {
-        compose.mode.set(entry.item.key, stateMode(picked));
-        composeRefresh();
-      }),
-      link,
-      quiet: left && !isRoot,
-    }),
-  );
-  if (isRoot && left) section.appendChild(composeEffect('Not mapped.', STATE_COLORS.out));
-  if (!isRoot && mode === 'in') section.appendChild(composeEffect('Joins the main building as part of one outline.', STATE_COLORS.in));
-  if (left) return;
-
-  entry.parts.forEach((part) => {
-    const kind = CONFIG.partKinds[part.code] || 'part';
-    const optional = partUse(part.code) === 'optional';
-    const split = compose.split.has(part.key);
-    const included = compose.include.has(part.key);
-    const partState: FootprintState = split ? 'own' : included ? 'in' : 'out';
-    const rest = ringDifference(entry.item.ring, part.ring);
-    const lost = Math.round(part.area);
-    const cut = compose.cut.has(part.key) && partState === 'out';
-    const promote = composeIconButton('↑', 'Use as building: map this footprint as the building, for when the footprint it stands on is only the lot or yard.', (event) => {
-      event.preventDefault();
-      compose.split.delete(part.key);
-      composeTogglePromoted(part.key);
-      composeRefresh();
-    });
-    const partNamed = partState === 'own' || (partState === 'out' && !optional) ? ` · ${STATE_NAMES[partState].toLowerCase()}` : optional && partState === 'out' ? ', off by default' : '';
-    section.appendChild(
-      composeRow({
-        focusKey: part.key,
-        thumb: composeThumb(part.ring, [], partState, 30, 22),
-        title: `${composeHeightLabel(part)}, ${lost} m²`,
-        detail: `${part.code}, ${kind}${partNamed}`,
-        control: composeStateButtons(`${part.code} ${composeHeightLabel(part)}`, ALL_STATES, partState, (picked) => {
-          if (picked === 'in') {
-            compose.include.add(part.key);
-            compose.split.delete(part.key);
-            compose.cut.delete(part.key);
-          } else if (picked === 'own') {
-            compose.split.add(part.key);
-            compose.include.delete(part.key);
-            compose.cut.delete(part.key);
-          } else {
-            compose.include.delete(part.key);
-            compose.split.delete(part.key);
-          }
-          composeRefresh();
-        }),
-        link: promote,
-        nested: true,
-      }),
-    );
-    if (partState === 'out') {
-      const holder = make('div', { margin: '-2px 0 0 42px' });
-      holder.appendChild(
-        composeChip('Also cut it out of the outline', cut, () => {
-          if (cut) compose.cut.delete(part.key);
-          else compose.cut.add(part.key);
-          composeRefresh();
-        }, { disabled: !rest && !cut, title: !rest && !cut ? 'Only a part against the edge of its base can be cut out.' : 'Leave the footprint out of the map and also cut it from the outline of its base.' }),
-      );
-      section.appendChild(holder);
-      if (cut) section.appendChild(composeEffect(`Not mapped. The outline loses ${lost} m².`, STATE_COLORS.out, 58));
-    } else if (partState === 'own') {
-      section.appendChild(composeEffect(rest ? `Cut from the base, as a building of its own. The base outline loses ${lost} m².` : 'Only a part against the edge of its base can be its own building.', STATE_COLORS.own, 58));
-    }
-  });
+/** The title of a card: the height and the area. When area was taken from the footprint, the original is struck through. */
+function composeCardTitle(item: Candidate, losses: Losses, mapped: boolean) {
+  // A card that is deep in the tree has little room. The title never loses the area: it breaks after the comma, and the
+  // height and the area each stay in one piece.
+  const title = make('b', { display: 'block', fontWeight: '600', fontVariantNumeric: 'tabular-nums' });
+  const full = Math.round(item.area);
+  const now = mapped ? Math.max(0, Math.round(item.area - (losses.lost.get(item.key) || 0))) : full;
+  const joined = (text: string) => text.replace(/ /g, ' ');
+  title.append(`${joined(composeHeightLabel(item))}, `);
+  if (now !== full) title.append(make('s', { color: INK.muted, fontWeight: '400' }, String(full)), ` ${now}`);
+  else title.append(String(full));
+  title.append(' m²');
+  return title;
 }
 
-function composeFootprints(panel: HTMLElement) {
+/**
+ * The footprints, as a list that follows the buildings. A footprint is listed under what it stands on, one level
+ * deeper for each level. A part that is split off is not: it moves up, as a building of its own, with the stripe
+ * of its color, and takes with it the parts that stand on it. The parts of a nearby base are listed once the base
+ * is in the building.
+ */
+function composeFootprints(panel: HTMLElement, plan: Plan | null) {
   const section = composeSection(panel, 'Footprints');
+  const owner = plan ? plan.owner : composeOwners();
+  const losses = composeLosses();
+  const next = Math.max(1, ...owner.values()) + 1;
   const root =
     compose.bases.find((entry) => entry.item.key === compose.primaryKey) ||
     compose.bases.find((entry) => entry.parts.some((part) => part.key === compose.primaryKey)) ||
     compose.bases[0];
-  if (root) composeBaseRows(section, root, 'where you clicked', true);
+  const moved: Candidate[] = [];
+  const refresh = (change: () => void) => () => {
+    change();
+    composeRefresh();
+  };
+
+  const baseRow = (item: Candidate, isRoot: boolean) => {
+    const on = compose.mode.get(item.key) === 'in';
+    const tone: Tone = on ? owner.get(item.key) || 1 : 0;
+    return composeRow({
+      focusKey: item.key,
+      thumb: composeThumb(item.ring, [], tone),
+      title: composeCardTitle(item, losses, on),
+      detail: `${item.code}, base`,
+      control: composeStateButtons(
+        `Footprint ${composeHeightLabel(item)}`,
+        [{ state: 'in', name: 'In the building' }, { state: 'out', name: 'Leave out' }],
+        on ? 'in' : 'out',
+        (state) => refresh(() => composeSetBase(item.key, state === 'in'))(),
+      ),
+      stripe: toneColor(tone),
+      depth: 0,
+      quiet: !on && !isRoot,
+      tip: on ? 'Click the card to leave it out' : 'Click the card to map it',
+      onCard: refresh(() => composeToggle(item)),
+    });
+  };
+
+  const partRow = (item: Candidate, depth: number) => {
+    const state = composePartState(item.key);
+    const split = state === 'split';
+    const mapped = state === 'in' || split;
+    const tone: Tone = state === 'cut' ? 'cut' : mapped ? owner.get(item.key) || 1 : 0;
+    const reshape = composeCanReshape(item);
+    let control: HTMLElement;
+    if (split) {
+      control = composeActionButton('undo', owner.get(item.key) || 2, 'Back to a part', refresh(() => composeUnsplit(item.key, 'out')));
+    } else {
+      const options: StateOption[] = [{ state: 'in', name: parentActiveName(item) }, { state: 'out', name: 'Leave out' }];
+      if (reshape) options.push({ state: 'cut', name: 'Leave out and cut it out of the outline: the building loses this area' });
+      const holder = make('span', { display: 'inline-flex', alignItems: 'center', gap: '4px' });
+      holder.appendChild(
+        composeStateButtons(`${item.code} ${composeHeightLabel(item)}`, options, state === 'cut' ? 'cut' : state === 'in' ? 'in' : 'out', (picked) => refresh(() => composeSetPart(item.key, picked))()),
+      );
+      if (reshape) holder.appendChild(composeActionButton('split', next, 'Split off: make it a building of its own', refresh(() => composeSplit(item.key))));
+      control = holder;
+    }
+    return composeRow({
+      focusKey: item.key,
+      thumb: composeThumb(item.ring, [], state === 'cut' ? 0 : tone),
+      title: composeCardTitle(item, losses, mapped),
+      detail: `${item.code}, ${split ? 'building' : 'part'}`,
+      control,
+      stripe: toneColor(tone),
+      depth,
+      tip: mapped ? 'Click the card to leave it out' : 'Click the card to map it',
+      onCard: refresh(() => composeToggle(item)),
+    });
+  };
+
+  /** Whether what a part stands on is in a building, for the name of its first icon. */
+  const parentActiveName = (item: Candidate) => {
+    const parent = compose.parent.get(item.key);
+    const on = parent ? (compose.mode.has(parent) ? compose.mode.get(parent) === 'in' : ['in', 'split'].includes(composePartState(parent))) : false;
+    return on ? 'In the building' : 'Map it as the building';
+  };
+
+  const tree = (item: Candidate, depth: number, isRoot: boolean, isBase: boolean) => {
+    section.appendChild(isBase ? baseRow(item, isRoot) : partRow(item, depth));
+    const open = isBase ? isRoot || compose.mode.get(item.key) === 'in' : ['in', 'split'].includes(composePartState(item.key));
+    if (!open) return;
+    composeChildren(item.key).forEach((child) => {
+      if (composePartState(child.key) === 'split') moved.push(child);
+      else tree(child, depth + 1, false, false);
+    });
+  };
+  const group = (item: Candidate, isRoot: boolean) => {
+    tree(item, 0, isRoot, true);
+    while (moved.length) tree(moved.shift() as Candidate, 0, false, false);
+  };
+
+  if (root) group(root.item, true);
   const others = compose.bases.filter((entry) => entry !== root);
   if (others.length) {
-    section.appendChild(make('div', { margin: '4px 0 0', fontSize: '12px', fontWeight: '600', color: INK.muted }, 'Nearby'));
-    others.forEach((entry) => composeBaseRows(section, entry, `${Math.round(entry.item.distance)} m away`, false));
+    section.appendChild(make('div', { margin: '4px 0 0', fontSize: '12px', fontWeight: '600', color: INK.muted }, 'Nearby, to join the building'));
+    others.forEach((entry) => group(entry.item, false));
   }
 }
 
@@ -603,10 +678,10 @@ function composeOptions(panel: HTMLElement, plan: Plan | null) {
   const chips = make('div', { display: 'flex', flexWrap: 'wrap', gap: '6px' });
   const reasons: string[] = [];
   chips.appendChild(
-    composeChip('One building', compose.flat, () => {
+    composeChip('One building, no parts', compose.flat, () => {
       compose.flat = !compose.flat;
       composeRefresh();
-    }, { title: 'Map the building without building:part ways.' }),
+    }, { title: 'Map every building without building:part ways.' }),
   );
   chips.appendChild(
     composeChip('Address, name, levels', compose.tags, () => {
@@ -614,12 +689,14 @@ function composeOptions(panel: HTMLElement, plan: Plan | null) {
       composeRefresh();
     }, { title: 'Write address, name and floors on the building.' }),
   );
-  if (plan && plan.unionInfo && plan.unionInfo.shown) {
+  const merging = Boolean(plan && plan.unionInfo && plan.unionInfo.shown);
+  const closedIn = Boolean(plan && plan.unionInfo && plan.unionInfo.holes && plan.unionInfo.holes.length);
+  if (plan && plan.unionInfo && merging) {
     chips.appendChild(
       composeChip('Merge bases', compose.unionBases && !compose.flat, () => {
         compose.unionBases = !compose.unionBases;
         composeRefresh();
-      }, { disabled: compose.flat, title: 'Merge the bases into one body.' }),
+      }, { disabled: compose.flat, title: 'Merge the bases of the building into one body.' }),
     );
     if (compose.unionBases && !compose.flat && plan.unionInfo.height) {
       const height = plan.unionInfo.height;
@@ -632,6 +709,14 @@ function composeOptions(panel: HTMLElement, plan: Plan | null) {
         ),
       );
     }
+  }
+  if (closedIn) {
+    chips.appendChild(
+      composeChip('Keep courtyard as a hole', compose.keepHoles, () => {
+        compose.keepHoles = !compose.keepHoles;
+        composeRefresh();
+      }, { title: 'The bases close in a courtyard. Off fills it in.' }),
+    );
   }
   compose.groups.forEach((group) => {
     const info = plan && plan.groupInfo.get(group.id);
@@ -664,10 +749,8 @@ function composeOptions(panel: HTMLElement, plan: Plan | null) {
     }
   });
   section.appendChild(chips);
-  if (plan && plan.unionInfo && plan.unionInfo.holes && plan.unionInfo.holes.length) {
-    section.appendChild(
-      make('div', { color: INK.warn, fontSize: '12px' }, `The bases enclose a hole (${plan.unionInfo.holes.map((area) => `${area} m²`).join(', ')}). The outline becomes a multipolygon.`),
-    );
+  if (!merging && !closedIn) {
+    section.appendChild(make('p', { margin: '0', color: INK.muted, fontSize: '12px' }, 'More options appear when two bases join or when bases close in a courtyard.'));
   }
   reasons.forEach((reason) => section.appendChild(make('div', { color: INK.muted, fontSize: '12px' }, reason)));
 }
@@ -690,8 +773,8 @@ function composeExisting(panel: HTMLElement, plan: Plan | null) {
       border: '0',
       borderLeft: index % 2 ? `1px solid ${INK.line}` : '0',
       borderTop: index > 1 ? `1px solid ${INK.line}` : '0',
-      background: chosen ? TINT.in : 'transparent',
-      boxShadow: chosen ? `inset 0 -2px 0 ${STATE_COLORS.in}` : 'none',
+      background: chosen ? toneBackground(1) : 'transparent',
+      boxShadow: chosen ? `inset 0 -2px 0 ${buildingColor(1)}` : 'none',
       color: chosen ? '#fff' : INK.muted,
       font: `${chosen ? '600' : '400'} 12px system-ui, sans-serif`,
       cursor: option.enabled ? 'pointer' : 'not-allowed',
@@ -804,14 +887,10 @@ export function composeRender() {
   body.setAttribute('data-body', '');
   panel.appendChild(body);
   composeShortcuts(body, plan);
-  composeFootprints(body);
+  composeFootprints(body, plan);
   composeOptions(body, plan);
   composeExisting(body, plan);
   composeAddress(body, plan);
-  if (plan && plan.notes.length) {
-    const notes = composeSection(body);
-    plan.notes.forEach((note) => notes.appendChild(make('div', { color: INK.warn }, note)));
-  }
 
   const foot = make('div', { flex: 'none', display: 'flex', flexDirection: 'column', gap: '8px', padding: '10px 14px 12px', borderTop: `1px solid ${INK.line}`, background: INK.slab });
   foot.appendChild(composeOutcome(plan));
@@ -822,9 +901,9 @@ export function composeRender() {
   const apply = make('button', {
     flex: '1',
     padding: '8px 12px',
-    border: `1px solid ${STATE_COLORS.in}`,
+    border: `1px solid ${buildingColor(1)}`,
     borderRadius: '6px',
-    background: STATE_COLORS.in,
+    background: buildingColor(1),
     color: '#04121f',
     font: '600 13px system-ui, sans-serif',
     cursor: ready ? 'pointer' : 'not-allowed',

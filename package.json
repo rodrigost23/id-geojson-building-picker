@@ -1,6 +1,6 @@
 {
   "name": "id-geojson-building-picker",
-  "version": "0.15.2",
+  "version": "0.16.0",
   "private": true,
   "type": "module",
   "description": "Userscript for the iD and Rapid OpenStreetMap editors that adds Rio de Janeiro building footprints from the city ArcGIS service.",

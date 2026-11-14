@@ -13,10 +13,9 @@ export interface AddressRecord {
 /** Which address fields the user lets the script fill. */
 export type AddressFields = Record<string, boolean>;
 
-/** A base footprint and the footprints standing on it. */
+/** A base footprint, or a part that became a building, and the footprints standing on it at any depth. */
 export interface BaseEntry {
   item: Candidate;
-  promoted: boolean;
   parts: Candidate[];
 }
 
@@ -85,6 +84,8 @@ export interface ExistingPlan {
 export interface BuildingPlan {
   address: AddressRecord | null;
   main: boolean;
+  /** One for the main building, then two and up for the buildings split off from parts. It picks the color. */
+  number: number;
   flat: boolean;
   outline: { ring: Ring; holes: Ring[]; tags: Tags };
   ground: PartPlan | null;
@@ -98,7 +99,12 @@ export interface BuildingPlan {
 
 export interface Plan {
   buildings: BuildingPlan[];
+  /** Footprints that are not mapped. */
   ignored: Candidate[];
+  /** Parts that are not mapped and are also cut out of the outline they stood in. */
+  cut: Candidate[];
+  /** The building number of every footprint that is mapped, by key. */
+  owner: Map<string, number>;
   notes: string[];
   ok: boolean;
   unionInfo: UnionInfo | null;
@@ -112,14 +118,22 @@ export interface ComposeState {
   click: { x: number; y: number } | null;
   items: Candidate[];
   primaryKey: string | null;
-  promoted: Set<string>;
+  /** Parts that were turned into a building of their own. */
   split: Set<string>;
-  /** Parts left out of the building whose footprint is also cut from the outline of their base. */
+  /** Parts left out of the building whose footprint is also cut from the outline they stood in. */
   cut: Set<string>;
   bases: BaseEntry[];
+  /** What each part stands on, by key: another part, or its base. Bases have no entry. */
+  parent: Map<string, string>;
+  /** A base is in the building or out of it: the value is in or ignore. */
   mode: Map<string, string>;
+  /** Parts mapped as parts of their building. A part the user never chose follows the footprint it stands on. */
   include: Set<string>;
+  /** Parts the user chose for, so they no longer follow the footprint they stand on. */
+  touched: Set<string>;
   flat: boolean;
+  /** Whether the outline keeps the hole that bases closing in a courtyard leave. */
+  keepHoles: boolean;
   /** Whether address, name and levels are written. Off leaves only the geometry and the source tags. */
   tags: boolean;
   unionBases: boolean;

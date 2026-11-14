@@ -1,11 +1,12 @@
+import { composeDescends, composeNormalize, composeOwners, composePartState, composeTreeOrder } from './choices.js';
 import { compose, virtualItem } from './state.js';
 import { CONFIG } from '../config.js';
 import { addressFor } from '../data/addresses.js';
-import { choosePrimary, describe, heightOf, ownersOf, partTags, partUse, roundedHeight, stackAbove } from '../data/candidates.js';
+import { choosePrimary, describe, heightOf, interiorShare, ownersOf, partTags, partUse, roundedHeight, shareInside, stackAbove } from '../data/candidates.js';
 import { boundsOverlap, closedRing, ringArea, ringBounds, round1 } from '../geometry/local.js';
 import { ringDifference, ringUnion, unionAll, unionShape } from '../geometry/rings.js';
 import { FILL_KEYS, addressTags } from '../osm/address-tags.js';
-import { classify, insideRing, partsInside } from '../osm/existing.js';
+import { classify, partsInside } from '../osm/existing.js';
 import { outlineTags } from '../osm/tags.js';
 import type { Candidate, EditorContext, OsmEntity, Point, Ring } from '../types.js';
 import type { BaseEntry, BuildingPlan, GroupInfo, PartPlan, Plan, PlanEntry } from '../compose/types.js';
@@ -21,11 +22,12 @@ export function composeInit(loc: Point, candidates: Candidate[], nearby: Candida
   compose.loc = loc;
   compose.items = pool.slice(0, 40);
   compose.primaryKey = choosePrimary(nearby, candidates).key;
-  compose.promoted = new Set();
   compose.split = new Set();
   compose.cut = new Set();
   compose.mode = new Map();
   compose.include = new Set();
+  compose.touched = new Set();
+  compose.keepHoles = true;
   compose.groupOn = new Map();
   compose.groupHeight = new Map();
   compose.flat = false;
@@ -41,13 +43,12 @@ export function composeInit(loc: Point, candidates: Candidate[], nearby: Candida
 }
 
 /**
- * Works out which footprints are bases, which base each other footprint stands on, and
- * which roof pieces touch across the divide between bases. A part can be promoted to a
- * base on purpose, for a footprint the service draws as the whole lot or yard.
+ * Works out which footprints are bases, which base each other footprint stands on, what each part stands on (a
+ * base, or a bigger part under it), and which roof pieces touch across the divide between bases.
  */
 export function composeLayout(fresh: boolean) {
   const items = compose.items;
-  const isBody = (item: Candidate) => CONFIG.baseCodes.includes(item.code) || compose.promoted.has(item.key);
+  const isBody = (item: Candidate) => CONFIG.baseCodes.includes(item.code);
   let bases = items.filter(isBody);
   if (!bases.length) {
     bases = items.filter(
@@ -59,9 +60,25 @@ export function composeLayout(fresh: boolean) {
     list.slice().sort((a, b) => (Math.abs(heightOf(a) - heightOf(b)) > 0.05 ? heightOf(a) - heightOf(b) : b.area - a.area));
   compose.bases = bases.map((base) => ({
     item: base,
-    promoted: compose.promoted.has(base.key),
     parts: sorted(items.filter((item) => owner.get(item.key) === base.key)),
   }));
+
+  // What each part stands on: the smallest bigger part that holds it, or else its base.
+  compose.parent = new Map();
+  compose.bases.forEach((entry) =>
+    entry.parts.forEach((part) => {
+      const holders = entry.parts
+        .filter(
+          (other) =>
+            other.key !== part.key &&
+            other.area > part.area + 0.01 &&
+            heightOf(other) <= heightOf(part) + 0.05 &&
+            (shareInside(part, other) >= 0.8 || interiorShare(part, other) >= 0.5),
+        )
+        .sort((a, b) => a.area - b.area);
+      compose.parent.set(part.key, holders.length ? holders[0].key : entry.item.key);
+    }),
+  );
 
   if (fresh) {
     const root =
@@ -70,6 +87,7 @@ export function composeLayout(fresh: boolean) {
       compose.bases[0];
     compose.mode = new Map(compose.bases.map((entry) => [entry.item.key, entry === root ? 'in' : 'ignore']));
     compose.include = new Set();
+    compose.touched = new Set();
     compose.bases.forEach((entry) =>
       entry.parts.forEach((part) => {
         if (partUse(part.code) === 'default') compose.include.add(part.key);
@@ -104,36 +122,6 @@ export function composeLayout(fresh: boolean) {
   });
 }
 
-/** Turns a part into a building of its own, or back into a part. */
-export function composeTogglePromoted(key: string) {
-  const before = new Map(compose.bases.flatMap((entry) => entry.parts.map((part) => [part.key, entry.item.key])));
-  if (compose.promoted.has(key)) {
-    compose.promoted.delete(key);
-    compose.mode.delete(key);
-    composeLayout(false);
-    const unpromoted = compose.items.find((item) => item.key === key);
-    if (unpromoted && !compose.include.has(key) && partUse(unpromoted.code) === 'default') {
-      compose.include.add(key);
-    }
-  } else {
-    compose.promoted.add(key);
-    compose.mode.set(key, 'in');
-    // The footprint it stood on was the lot or yard, so it leaves the building.
-    const yard = before.get(key);
-    if (yard && compose.mode.get(yard) === 'in') compose.mode.set(yard, 'ignore');
-    composeLayout(false);
-    compose.include.delete(key);
-    compose.bases.forEach((entry) =>
-      entry.parts.forEach((part) => {
-        if (partUse(part.code) === 'default' && !compose.include.has(part.key) && !before.has(part.key)) compose.include.add(part.key);
-      }),
-    );
-  }
-  compose.bases.forEach((entry) => {
-    if (!compose.mode.has(entry.item.key)) compose.mode.set(entry.item.key, 'ignore');
-  });
-}
-
 export function composeUnionHeight(baseItems: Candidate[]) {
   const options = [...new Set(baseItems.map(roundedHeight))].sort((a, b) => a - b);
   if (compose.unionHeight !== null && options.includes(compose.unionHeight)) return { options, value: compose.unionHeight };
@@ -152,17 +140,18 @@ export function composeBuilding(ctx: EditorContext, entry: PlanEntry, plan: Plan
     shape = plain ? { ring: plain, holes: [] } : unionShape(baseItems);
   }
   if (!shape) {
-    plan.notes.push('The bases in this building do not share a wall. Set one of them to a separate building.');
+    plan.notes.push('The main building is in pieces that do not touch. Leave one of them out.');
     return null;
   }
   const outlineRing = shape.ring;
-  const holes = shape.holes;
+  // Bases that close in a courtyard leave a hole. The outline keeps it unless the user fills it in.
+  const closedIn = shape.holes;
+  const holes = s.keepHoles ? closedIn : [];
   const merged = baseItems.length > 1 && s.unionBases;
   const uppers: any[] = [];
   entry.bases.forEach((base) =>
     base.parts.forEach((part) => {
-      if (s.include.has(part.key)) uppers.push(part);
-      else plan.ignored.push(part);
+      if (composePartState(part.key) === 'in') uppers.push(part);
     }),
   );
 
@@ -185,7 +174,7 @@ export function composeBuilding(ctx: EditorContext, entry: PlanEntry, plan: Plan
       shown: baseItems.length > 1,
       feasible: true,
       height: baseItems.length > 1 ? composeUnionHeight(baseItems) : null,
-      holes: holes.map((ring) => Math.round(ringArea(ring))),
+      holes: closedIn.map((ring) => Math.round(ringArea(ring))),
     };
     plan.groupInfo = new Map();
   }
@@ -260,6 +249,7 @@ export function composeBuilding(ctx: EditorContext, entry: PlanEntry, plan: Plan
   const building: BuildingPlan = {
     address: record,
     main: entry.main,
+    number: entry.main ? 1 : 2,
     flat: s.flat,
     outline: { ring: outlineRing, holes, tags: outlineBase },
     ground: groundPart,
@@ -310,75 +300,107 @@ export function composeBuilding(ctx: EditorContext, entry: PlanEntry, plan: Plan
   return building;
 }
 
+/** A footprint that starts a building, what is left of its shape, the parts still standing on it, and the buildings split off. */
+interface Expanded {
+  item: Candidate;
+  parts: Candidate[];
+  extras: BaseEntry[];
+}
+
 /**
- * A part marked as split off becomes a building of its own and the base loses its footprint,
- * so the base keeps the rest of its shape. A part marked as cut is not mapped at all, but the
- * base loses its footprint the same way. Parts standing on either go with it.
+ * The part of a building that starts at a base, or at a part that was split off. A part that is split off becomes
+ * a building of its own, and the building it left loses its footprint, so it keeps the rest of its shape. A part that
+ * is cut out is not mapped, and the building loses its footprint the same way. What stands on a part goes with it:
+ * with the building it became, or away when it was cut out. The footprints that stand on a split part are parts of
+ * that building, so the same rules run again inside it.
  */
-export function composeExpand(base: BaseEntry, plan: Plan): { main: BaseEntry; extra: BaseEntry[] } | null {
-  const splits = base.parts.filter((part) => compose.split.has(part.key));
-  const cuts = base.parts.filter((part) => compose.cut.has(part.key) && !compose.split.has(part.key) && !compose.include.has(part.key));
-  if (!splits.length && !cuts.length) return { main: base, extra: [] };
-  let ring = base.item.ring;
-  const extra = [];
-  const dropped = new Set<string>();
-  for (const part of [...splits, ...cuts]) {
+function composeExpandRoot(root: Candidate, parts: Candidate[], plan: Plan): Expanded | null {
+  const order = composeTreeOrder();
+  const removable = parts.filter((part) => ['split', 'cut'].includes(composePartState(part.key)));
+  // Only the outermost ones: a part that stands on another one that is split or cut goes along with it.
+  const removals = removable
+    .filter((part) => !removable.some((other) => other.key !== part.key && composeDescends(part.key, other.key)))
+    .sort((a, b) => (order.get(a.key) as number) - (order.get(b.key) as number));
+  let ring = root.ring;
+  const extras: BaseEntry[] = [];
+  const gone = new Set<string>();
+  for (const part of removals) {
+    const split = composePartState(part.key) === 'split';
     const rest = ringDifference(ring, part.ring);
     if (!rest) {
-      const how = compose.split.has(part.key) ? 'split off' : 'cut out';
-      plan.notes.push(`${describe(part)} is not against the edge of its base, so it cannot be ${how}.`);
+      plan.notes.push(`${describe(part)} is not against the edge of what it stands on, so it cannot be ${split ? 'split off' : 'cut out'}.`);
       return null;
     }
     ring = closedRing(rest);
-    const standing = base.parts.filter((other) => other.key !== part.key && !compose.split.has(other.key) && insideRing(other, part.ring));
-    if (compose.split.has(part.key)) {
-      extra.push({ item: part, promoted: false, parts: standing });
-    } else {
-      plan.ignored.push(part);
-      standing.forEach((other) => dropped.add(other.key));
+    const under = parts.filter((other) => other.key !== part.key && composeDescends(other.key, part.key));
+    gone.add(part.key);
+    under.forEach((other) => gone.add(other.key));
+    if (split) {
+      const inner = composeExpandRoot(part, under, plan);
+      if (!inner) return null;
+      extras.push({ item: inner.item, parts: inner.parts }, ...inner.extras);
     }
   }
-  const moved = new Set([...extra.flatMap((entry) => entry.parts.map((part) => part.key)), ...dropped]);
-  const item = { ...base.item, ring, bounds: ringBounds(ring), area: ringArea(ring) };
   return {
-    main: {
-      item,
-      promoted: base.promoted,
-      parts: base.parts.filter((part) => !compose.split.has(part.key) && !compose.cut.has(part.key) && !moved.has(part.key)),
-    },
-    extra,
+    item: { ...root, ring, bounds: ringBounds(ring), area: ringArea(ring) },
+    parts: parts.filter((part) => !gone.has(part.key)),
+    extras,
   };
 }
 
+/** Every footprint that stands on another one, at any depth. */
+function composeBelow(key: string): Candidate[] {
+  return compose.bases.flatMap((entry) => entry.parts).filter((part) => composeDescends(part.key, key));
+}
+
 export function composePlan(ctx: EditorContext): Plan {
+  composeNormalize();
   const s = compose;
-  const plan: Plan = { buildings: [], ignored: [], notes: [], ok: false, unionInfo: null, groupInfo: new Map() };
+  const owner = composeOwners();
+  const plan: Plan = { buildings: [], ignored: [], cut: [], owner, notes: [], ok: false, unionInfo: null, groupInfo: new Map() };
   const inBases: BaseEntry[] = [];
-  const entries: PlanEntry[] = [];
   const extras: BaseEntry[] = [];
+  const take = (root: Candidate, parts: Candidate[]) => {
+    const expanded = composeExpandRoot(root, parts, plan);
+    if (!expanded) return false;
+    inBases.push({ item: expanded.item, parts: expanded.parts });
+    extras.push(...expanded.extras);
+    return true;
+  };
   for (const base of s.bases) {
-    const mode = s.mode.get(base.item.key);
-    if (mode === 'ignore') {
-      plan.ignored.push(base.item, ...base.parts);
+    if (s.mode.get(base.item.key) === 'in') {
+      if (!take(base.item, base.parts)) return finishPlan(plan);
       continue;
     }
-    const expanded = composeExpand(base, plan);
-    if (!expanded) return plan;
-    if (mode === 'in') inBases.push(expanded.main);
-    else entries.push({ bases: [expanded.main], main: false });
-    extras.push(...expanded.extra);
+    // A base that is left out can still have parts the user mapped: they stand in for it, and the biggest
+    // of them gives the outline. Only those that do not stand on another mapped part start the building.
+    const mapped = base.parts.filter((part) => composePartState(part.key) === 'in');
+    const tops = mapped.filter((part) => !mapped.some((other) => other.key !== part.key && composeDescends(part.key, other.key)));
+    for (const top of tops) if (!take(top, composeBelow(top.key))) return finishPlan(plan);
   }
-  if (inBases.length) entries.unshift({ bases: inBases, main: true });
+  const entries: PlanEntry[] = [];
+  if (inBases.length) entries.push({ bases: inBases, main: true });
   extras.forEach((base) => entries.push({ bases: [base], main: false }));
   if (!entries.length) {
-    plan.notes.push('Choose at least one base to map.');
-    return plan;
+    plan.notes.push('Nothing to map. Put a footprint in the building.');
+    return finishPlan(plan);
   }
   for (const entry of entries) {
     const building = composeBuilding(ctx, entry, plan);
-    if (!building) return plan;
+    if (!building) return finishPlan(plan);
+    building.number = (owner.get(entry.bases[0].item.key) as number) || (entry.main ? 1 : plan.buildings.length + 1);
     plan.buildings.push(building);
   }
   plan.ok = !plan.buildings.some((building) => building.blocked);
+  return finishPlan(plan);
+}
+
+/** Lists the footprints that are not mapped, and the parts that were cut out, once the buildings are known. */
+function finishPlan(plan: Plan): Plan {
+  const cut = compose.bases.flatMap((entry) => entry.parts).filter((part) => composePartState(part.key) === 'cut');
+  const insideCut = (key: string) => cut.some((part) => composeDescends(key, part.key));
+  plan.cut = cut;
+  plan.ignored = compose.items.filter((item) => !plan.owner.has(item.key) && !cut.some((part) => part.key === item.key) && !insideCut(item.key));
   return plan;
 }
+

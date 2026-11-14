@@ -115,15 +115,18 @@ describe('compose panel', () => {
     check('panel position set from style object', panel.style.position === 'fixed' && panel.style.display === 'flex');
   });
 
-  it('promotes a part to the building when its base is only the yard', () => {
+  it('a part chosen for stands in for a base that is left out', () => {
     initFound();
-    const ea = C.bases.find((x) => x.item.key === found.a.key); const target = ea.parts.slice().sort((x, y) => y.area - x.area)[0];
-    api.composeTogglePromoted(target.key);
-    console.log('promoted', target.code, target.props.ALTURA.toFixed(1), 'bases now', C.bases.map((b) => b.item.code + (b.promoted ? '*' : '') + ':' + C.mode.get(b.item.key)).join(' '));
-    ctx = mkctx(); plan = api.composePlan(ctx); dump(plan);
-    check('promoted part is the building, yard left out', plan.ok && plan.buildings.length === 1 && Math.abs(api.ringArea(plan.buildings[0].outline.ring) - target.area) < 1);
-    api.composeTogglePromoted(target.key);
-    check('promotion can be undone', !C.bases.some((b) => b.promoted) && C.bases.find((x) => x.item.key === found.a.key).parts.some((p) => p.key === target.key));
+    const ea = C.bases.find((x) => x.item.key === found.a.key);
+    const target = ea.parts.filter((p) => C.parent.get(p.key) === ea.item.key).sort((x, y) => y.area - x.area)[0];
+    api.composeSetBase(ea.item.key, false);
+    ctx = mkctx(); plan = api.composePlan(ctx);
+    check('a base left out with parts nobody chose maps nothing', !plan.buildings.length && !plan.owner.has(ea.item.key));
+    api.composeSetPart(target.key, 'in');
+    plan = api.composePlan(ctx); dump(plan);
+    check('the part chosen is the building and the base is left out', plan.ok && plan.buildings.length === 1 && Math.abs(api.ringArea(plan.buildings[0].outline.ring) - target.area) < 1 && !plan.owner.has(ea.item.key));
+    api.composeSetBase(ea.item.key, true);
+    check('with the base back in, the part is still in the building', api.composePartState(target.key) === 'in');
   });
 
   it('splits a part off as a building of its own', () => {
@@ -193,18 +196,14 @@ describe('compose panel', () => {
     const base = C.bases.find((x) => x.item.key === found.a.key);
     const part = base.parts.find((p) => api.partUse(p.code) === 'default') || base.parts[0];
     C.mode.set(base.item.key, 'in');
-    const state = () => (C.split.has(part.key) ? 'own' : C.include.has(part.key) ? 'in' : 'out');
-    C.include.add(part.key); C.split.delete(part.key);
-    const seen = [state()];
-    for (let i = 0; i < 3; i++) { api.composeStepFor(part).run(); seen.push(state()); }
-    check('a part goes in, own, out and back in', seen.join(',') === 'in,own,out,in');
+    const seen = [api.composePartState(part.key)];
+    const edge = api.composeCanReshape(part);
+    for (let i = 0; i < 3; i++) { api.composeStepFor(part).run(); seen.push(api.composePartState(part.key)); }
+    check('a part goes in, out, then cut out when it can be, and back in', seen.join(',') === (edge ? 'in,out,cut,in' : 'in,out,in,out'));
     const modes = [C.mode.get(base.item.key)];
-    for (let i = 0; i < 3; i++) { api.composeStepFor(base.item).run(); modes.push(C.mode.get(base.item.key)); }
-    check('a base goes in, apart, ignore and back in', modes.join(',') === 'in,apart,ignore,in');
-    C.mode.set(base.item.key, 'ignore');
-    const blocked = api.composeStepFor(part);
-    check('a part of a left-out base cannot be stepped', blocked.blocked && /left out/.test(blocked.text));
-    check('the step says what the click will do', /in the building|own|left out/.test(api.composeStepFor(base.item).text));
+    for (let i = 0; i < 2; i++) { api.composeStepFor(base.item).run(); modes.push(C.mode.get(base.item.key)); }
+    check('a base goes in, out and back in', modes.join(',') === 'in,ignore,in');
+    check('the step says what the click will do', /in the building|left out/.test(api.composeStepFor(base.item).text));
   });
 
   it('cuts a left-out part from the outline of its base', () => {
@@ -222,10 +221,10 @@ describe('compose panel', () => {
     ctx = mkctx();
     const whole = api.composePlan(ctx);
     check('left out alone keeps the full outline', Math.abs(api.ringArea(whole.buildings[0].outline.ring) - cutCase.b.area) < 1);
-    C.cut.add(cutCase.p.key);
+    api.composeSetPart(cutCase.p.key, 'cut');
     const cut = api.composePlan(ctx);
     check('cut gives one building without the part', cut.ok && cut.buildings.length === 1 && api.ringArea(cut.buildings[0].outline.ring) < cutCase.b.area - 1);
-    check('the cut part is not mapped', cut.ignored.some((i) => i.key === cutCase.p.key));
+    check('the cut part is not mapped and is listed as cut', cut.cut.some((i) => i.key === cutCase.p.key) && !cut.owner.has(cutCase.p.key));
     api.composeApply(ctx);
     const blds = Object.values(ctx.g.entities).filter((e) => e && e.type === 'way' && e.tags.building);
     check('one building is added', blds.length === 1);
