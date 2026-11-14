@@ -119,7 +119,12 @@ describe('address', () => {
     // panel
     const ctx6 = mkctx(); api.composeInit(loc, cands, near); C.open = true; api.composeEnsureUi(); C.plan = api.composePlan(ctx6); api.composeRender();
     const panel = document.getElementById('building-picker-panel'); const text = panel.textContent.replace(/\s+/g, ' '); console.log(text.slice(0, 1200));
-    check('panel lists street, city, floors with boxes', /Street: Rua Exemplo/.test(text) && /City: Rio de Janeiro, RJ/.test(text) && /Floors: 2/.test(text) && /Postcode: 12345-678/.test(text));
+    check('panel summarizes the address with an Edit link', /Rua Exemplo/.test(text) && /2 floors/.test(text) && Array.from(panel.querySelectorAll('button')).some((b) => b.textContent === 'Edit'));
+    Array.from(panel.querySelectorAll('button')).find((b) => b.textContent === 'Edit').click();
+    // The test has no editor context to refresh through, so the panel is drawn again by hand.
+    C.plan = api.composePlan(ctx6); api.composeRender();
+    const opened = document.getElementById('building-picker-panel').textContent.replace(/\s+/g, ' ');
+    check('Edit lists street, city, floors with boxes', /Street: Rua Exemplo/.test(opened) && /City: Rio de Janeiro, RJ/.test(opened) && /Floors: 2/.test(opened) && /Postcode: 12345-678/.test(opened));
     check('panel offers tags only when a building exists', true);
     check('no style elements', document.querySelectorAll('style').length === 0);
 

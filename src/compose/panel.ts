@@ -1,37 +1,50 @@
-import { STATE_COLORS, composeDraw } from './draw.js';
+import { composeDraw } from './draw.js';
 import { composeClose } from './execute.js';
 import { composePlan, composeTogglePromoted } from './plan.js';
 import { composePlanFor, composeShortcutApply, composeSummary, shortcutState } from './shortcuts.js';
 import type { ShortcutKind } from './shortcuts.js';
-import { compose } from './state.js';
+import { STATE_COLORS, compose } from './state.js';
 import { CONFIG, VERSION } from '../config.js';
 import { houseNumberOf, partUse } from '../data/candidates.js';
 import { getContext } from '../editor/context.js';
 import { toast } from '../editor/toast.js';
+import { ringArea } from '../geometry/local.js';
 import { ringDifference } from '../geometry/rings.js';
 import { mapNodeOf } from '../gestures/events.js';
 import { SVG_NS } from '../gestures/preview.js';
 import { FILL_KEYS } from '../osm/address-tags.js';
 import { heightValue } from '../osm/tags.js';
 import type { Candidate, Ring } from '../types.js';
-import type { AddressRecord, ExistingPlan, Plan } from './types.js';
+import type { AddressRecord, BaseEntry, BuildingPlan, ExistingPlan, Plan } from './types.js';
 
 // Panel. Every style goes through element.style, which a page policy on inline style
-// elements does not block.
+// elements does not block. The panel reads top to bottom: what the shortcuts do, the result,
+// the footprints with one state each, and the options.
+
+/** The colors of the panel. Footprint states use STATE_COLORS, the same as the map overlay. */
+const INK = { slab: '#171b21', row: '#20262e', rowHigh: '#2a323d', line: '#333c48', text: '#e8ecf1', muted: '#9aa5b3', warn: '#ffb340' };
+
+export type FootprintState = 'in' | 'own' | 'out';
+
+const TINT: Record<FootprintState, string> = { in: 'rgba(77,163,255,0.22)', own: 'rgba(47,211,160,0.22)', out: 'rgba(142,152,166,0.2)' };
 
 export const PANEL_STYLE = {
   position: 'fixed',
   zIndex: '99996',
   boxSizing: 'border-box',
   overflowY: 'auto',
-  padding: '10px',
+  padding: '0',
   borderRadius: '8px',
-  background: 'rgba(24,24,24,0.96)',
-  color: '#fff',
-  font: '13px/1.4 sans-serif',
+  border: `1px solid ${INK.line}`,
+  background: INK.slab,
+  color: INK.text,
+  font: '13px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
   display: 'none',
-  boxShadow: '0 4px 18px rgba(0,0,0,0.45)',
+  boxShadow: '0 10px 30px rgba(0,0,0,0.45)',
 };
+
+/** Whether the field list of the address section is open. It resets whenever the panel opens. */
+let addressOpen = false;
 
 export function css<T extends HTMLElement | SVGElement>(node: T, declarations: Record<string, string>): T {
   Object.assign(node.style, declarations);
@@ -82,6 +95,7 @@ export function composeOpen() {
   composeEnsureUi();
   compose.open = true;
   compose.checked = false;
+  addressOpen = false;
   composeRefresh();
 }
 
@@ -115,14 +129,14 @@ export function composeChips(options: number[], value: number | null | undefined
   const row = make('span', { display: 'inline-flex', gap: '4px', flexWrap: 'wrap', marginLeft: '6px' });
   options.forEach((option) => {
     const chip = make('button', {
-      padding: '1px 7px',
-      border: '1px solid #666',
-      borderRadius: '10px',
-      background: option === value ? '#0a84ff' : 'transparent',
-      color: '#fff',
+      padding: '1px 8px',
+      border: `1px solid ${option === value ? STATE_COLORS.in : INK.line}`,
+      borderRadius: '999px',
+      background: option === value ? TINT.in : 'transparent',
+      color: INK.text,
       cursor: disabled ? 'default' : 'pointer',
       opacity: disabled ? '0.45' : '1',
-      font: '12px sans-serif',
+      font: '12px system-ui, sans-serif',
     }, `${option} m`);
     chip.disabled = Boolean(disabled);
     chip.addEventListener('click', () => onPick(option));
@@ -145,21 +159,22 @@ export function composeCheckbox(label: string, checked: boolean, onChange: (chec
   // The label and its hint share one column, so the box stays beside the first line of text.
   const text = make('span', { flex: '1 1 120px', minWidth: '0', overflowWrap: 'anywhere' });
   text.appendChild(make('span', null, label));
-  if (hint) text.appendChild(make('span', { display: 'block', color: '#ffb340', fontSize: '12px' }, hint));
+  if (hint) text.appendChild(make('span', { display: 'block', color: INK.warn, fontSize: '12px' }, hint));
   row.append(box, text);
   return row;
 }
 
+/** A quiet text button, for a secondary action inside a row. */
 export function composeLink(label: string, title: string, onClick: (event: Event) => void, state: { active?: boolean; disabled?: boolean } = {}) {
   const button = make('button', {
-    padding: '0 6px',
-    border: '1px solid #666',
-    borderRadius: '10px',
-    background: state.active ? '#0a84ff' : 'transparent',
-    color: state.active ? '#fff' : '#9ec9ff',
+    padding: '0',
+    border: '0',
+    background: 'none',
+    color: STATE_COLORS.in,
+    textDecoration: 'underline',
     cursor: state.disabled ? 'default' : 'pointer',
     opacity: state.disabled ? '0.45' : '1',
-    font: '11px sans-serif',
+    font: '12px system-ui, sans-serif',
     whiteSpace: 'nowrap',
   }, label);
   button.title = title;
@@ -167,8 +182,6 @@ export function composeLink(label: string, title: string, onClick: (event: Event
   button.addEventListener('click', onClick);
   return button;
 }
-
-export type FootprintState = 'in' | 'own' | 'out';
 
 const THUMB_FILL = { in: 'rgba(77,163,255,0.28)', own: 'rgba(47,211,160,0.28)', out: 'rgba(142,152,166,0.10)' };
 
@@ -210,6 +223,94 @@ export function composeThumb(outer: Ring, holes: Ring[], state: FootprintState, 
   return svg;
 }
 
+/** One block of the panel, told apart from the previous one by a line. */
+function composeSection(panel: HTMLElement, title?: string): HTMLElement {
+  const section = make('div', {
+    padding: '10px 14px',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '8px',
+    borderTop: panel.childElementCount ? `1px solid ${INK.line}` : '0',
+  });
+  if (title) section.appendChild(make('div', { fontWeight: '600' }, title));
+  panel.appendChild(section);
+  return section;
+}
+
+function composeSubheading(text: string) {
+  return make('div', { margin: '4px 0 0', fontSize: '12px', fontWeight: '600', color: INK.muted }, text);
+}
+
+/** A one-line note: a dot in the color of the state, then what the choice does. */
+function composeEffect(text: string, color: string) {
+  const line = make('div', { display: 'flex', gap: '6px', alignItems: 'baseline', color: INK.muted, fontSize: '12px' });
+  line.append(make('span', { flex: 'none', width: '7px', height: '7px', borderRadius: '50%', background: color }), make('span', { minWidth: '0' }, text));
+  return line;
+}
+
+/** Radio-like buttons side by side. The chosen one takes the color of its state. */
+function composeSegmented(label: string, options: [string, string, FootprintState][], current: string, onPick: (value: string) => void, disabled = false) {
+  const group = make('div', {
+    display: 'grid',
+    gridAutoFlow: 'column',
+    gridAutoColumns: '1fr',
+    border: `1px solid ${INK.line}`,
+    borderRadius: '6px',
+    overflow: 'hidden',
+    opacity: disabled ? '0.4' : '1',
+  });
+  group.setAttribute('role', 'radiogroup');
+  group.setAttribute('aria-label', label);
+  options.forEach(([value, text, state], index) => {
+    const chosen = value === current;
+    const button = make('button', {
+      padding: '4px 4px',
+      border: '0',
+      borderLeft: index ? `1px solid ${INK.line}` : '0',
+      background: chosen ? TINT[state] : 'transparent',
+      boxShadow: chosen ? `inset 0 -2px 0 ${STATE_COLORS[state]}` : 'none',
+      color: chosen ? '#fff' : INK.muted,
+      fontWeight: chosen ? '600' : '400',
+      font: `${chosen ? '600' : '400'} 12px system-ui, sans-serif`,
+      cursor: disabled ? 'not-allowed' : 'pointer',
+    }, text);
+    button.setAttribute('role', 'radio');
+    button.setAttribute('aria-checked', String(chosen));
+    button.disabled = disabled;
+    button.addEventListener('click', () => onPick(value));
+    group.appendChild(button);
+  });
+  return group;
+}
+
+/** A card for one footprint. Hovering it highlights the footprint on the map. */
+function composeCard(focusKey: string, nested: boolean) {
+  const card = make('div', { background: INK.row, borderRadius: '6px', padding: '8px 10px 9px', display: 'flex', flexDirection: 'column', gap: '7px', position: 'relative' });
+  if (nested) {
+    css(card, { marginLeft: '16px' });
+    card.appendChild(make('span', { position: 'absolute', left: '-9px', top: '-4px', height: 'calc(50% + 4px)', width: '9px', boxSizing: 'border-box', borderLeft: `2px solid ${INK.line}`, borderBottom: `2px solid ${INK.line}`, borderBottomLeftRadius: '6px' }));
+  }
+  card.addEventListener('mouseenter', () => {
+    compose.focus = focusKey;
+    card.style.background = INK.rowHigh;
+  });
+  card.addEventListener('mouseleave', () => {
+    compose.focus = null;
+    card.style.background = INK.row;
+  });
+  return card;
+}
+
+/** The thumbnail, the main line and the smaller line of a card. */
+function composeCardTop(thumb: SVGSVGElement, title: string, detail: string, side?: HTMLElement) {
+  const top = make('div', { display: 'flex', gap: '10px', alignItems: 'center' });
+  const text = make('div', { flex: '1', minWidth: '0' });
+  text.append(make('div', { fontWeight: '600' }, title), make('div', { color: INK.muted, fontSize: '12px' }, detail));
+  top.append(thumb, text);
+  if (side) top.appendChild(side);
+  return top;
+}
+
 /**
  * The apply buttons under the title. Each one finishes the job in one click: the current
  * choices, or the current choices with one change. Hovering a button previews it on the map
@@ -218,8 +319,9 @@ export function composeThumb(outer: Ring, holes: Ring[], state: FootprintState, 
 function composeShortcuts(panel: HTMLElement, plan: Plan | null) {
   const ctx = getContext();
   if (!ctx) return;
+  const section = composeSection(panel, 'Apply in one click');
   const idle = 'The buttons use the choices below.';
-  const hint = make('div', { color: '#aaa', fontSize: '12px', minHeight: '16px', marginTop: '4px' }, idle);
+  const hint = make('div', { color: INK.muted, fontSize: '12px', minHeight: '16px' }, idle);
   const preview = (kind: ShortcutKind | null) => {
     compose.plan = kind ? composePlanFor(ctx, kind) : composePlan(ctx);
     hint.textContent = kind ? `Preview: ${composeSummary(compose.plan)}` : idle;
@@ -233,21 +335,20 @@ function composeShortcuts(panel: HTMLElement, plan: Plan | null) {
     ['address', 'Address only, keep shape'],
     ['update', 'Update existing'],
   ];
-  const grid = make('div', { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '4px', marginTop: '6px' });
+  const grid = make('div', { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' });
   defs.forEach(([kind, label]) => {
     const state = shortcutState(ctx, kind, plan);
     if (!state.shown) return;
     const primary = kind === 'add';
     const button = make('button', {
-      padding: '5px 8px',
-      border: primary ? '0' : '1px solid #666',
-      borderRadius: '4px',
+      padding: '8px 10px',
+      border: primary ? `1px solid ${STATE_COLORS.in}` : `1px solid ${INK.line}`,
+      borderRadius: '6px',
       background: primary ? STATE_COLORS.in : 'transparent',
-      color: primary ? '#04121f' : '#fff',
-      fontWeight: primary ? 'bold' : 'normal',
-      cursor: state.enabled ? 'pointer' : 'default',
+      color: primary ? '#04121f' : INK.text,
+      cursor: state.enabled ? 'pointer' : 'not-allowed',
       opacity: state.enabled ? '1' : '0.4',
-      font: primary ? 'bold 13px sans-serif' : '12px sans-serif',
+      font: `${primary ? '600' : '500'} 13px system-ui, sans-serif`,
       gridColumn: primary ? '1 / -1' : 'auto',
     }, label);
     button.disabled = !state.enabled;
@@ -257,207 +358,180 @@ function composeShortcuts(panel: HTMLElement, plan: Plan | null) {
     ['mouseleave', 'blur'].forEach((name) => button.addEventListener(name, () => preview(null)));
     grid.appendChild(button);
   });
-  panel.append(grid, hint);
+  section.append(grid, hint);
 }
 
-export function composeRender() {
-  const panel = compose.panel;
-  if (!panel) return;
-  if (!compose.open) {
-    panel.style.display = 'none';
+/** What the plan will make, one card per building. */
+function composeResult(panel: HTMLElement, plan: Plan | null) {
+  const section = composeSection(panel, 'Result');
+  section.setAttribute('aria-live', 'polite');
+  if (!plan || !plan.buildings.length) {
+    section.appendChild(make('p', { margin: '0', color: INK.muted }, plan && plan.notes[0] ? plan.notes[0] : 'Nothing to map. Choose at least one footprint.'));
     return;
   }
-  composePlace();
-  panel.style.display = 'block';
-  panel.textContent = '';
-  const plan = compose.plan;
-  // Each section is told apart by a thin line above its heading.
-  const heading = (text: string) => panel.appendChild(make('div', { fontWeight: 'bold', margin: '12px 0 4px', padding: '10px 0 0', borderTop: '1px solid #3a3a3a', color: '#e8ecf1' }, text));
-  const titleRow = make('div', { display: 'flex', justifyContent: 'space-between', alignItems: 'center' });
-  titleRow.append(make('span', { fontWeight: 'bold' }, `Building picker ${VERSION}`), make('span', { color: '#aaa', fontSize: '12px' }, 'Enter applies, Esc cancels'));
-  panel.appendChild(titleRow);
-
-  composeShortcuts(panel, plan);
-
-  if (plan && plan.buildings.length) {
-    heading('Result');
-    plan.buildings.forEach((building, index) => {
-      const color = building.main ? STATE_COLORS.in : STATE_COLORS.own;
-      const card = make('div', { display: 'flex', gap: '8px', alignItems: 'flex-start', margin: '4px 0 8px' });
-      const box = make('div', { flex: '1', minWidth: '0' });
-      const shape = building.existing && building.existing.action === 'tags' ? building.existing.ring : building.outline.ring;
-      card.append(composeThumb(shape, building.existing && building.existing.action === 'tags' ? [] : building.outline.holes || [], building.main ? 'in' : 'own', 52, 40), box);
-      if (building.existing && building.existing.action === 'tags') {
-        box.appendChild(make('div', { color: '#ddd' }, 'Building already mapped here: its shape stays, address, name and levels are added.'));
-      } else {
-        const title = `${plan.buildings.length > 1 ? `Building ${index + 1}` : 'Building'}: outline ${building.outline.tags.height ? `${building.outline.tags.height} m` : 'no height'}${building.parts.length || building.ground ? ' (tallest part included)' : ''}`;
-        box.appendChild(make('div', { color }, title));
-      }
-      const rows = building.existing && building.existing.action === 'tags' ? [] : [...(building.ground ? [building.ground] : []), ...building.parts];
-      rows.forEach((row) => {
-        const label = row.role === 'ground' ? 'ground' : row.role === 'base' ? 'base' : row.item.virtual ? 'merged' : row.item.code;
-        const from = row.tags.min_height ? ` from ${row.tags.min_height}` : '';
-        box.appendChild(make('div', { marginLeft: '10px', color: '#ddd' }, `${label}: ${row.tags.height ? `${row.tags.height} m` : 'n/a'}${from} · ${row.tags['building:part']}`));
-      });
-      if (building.flat) box.appendChild(make('div', { marginLeft: '10px', color: '#ddd' }, 'no parts'));
-      const filled = Object.entries(building.outline.tags).filter(([key]) => FILL_KEYS.includes(key) || key === 'source');
-      if (filled.length) box.appendChild(make('div', { marginLeft: '10px', color: '#ddd' }, filled.map(([key, value]) => `${key.replace('addr:', '')}=${value}`).join(' · ')));
-      panel.appendChild(card);
-    });
-    if (plan.ignored.length) {
-      panel.appendChild(make('div', { color: STATE_COLORS.out, fontSize: '12px' }, `Left out: ${plan.ignored.length} footprint${plan.ignored.length === 1 ? '' : 's'}`));
+  plan.buildings.forEach((building: BuildingPlan, index) => {
+    const tagsOnly = Boolean(building.existing && building.existing.action === 'tags');
+    const shape = tagsOnly && building.existing ? building.existing.ring : building.outline.ring;
+    const holes = tagsOnly ? [] : building.outline.holes || [];
+    const area = Math.round(ringArea(shape) - holes.reduce((sum, hole) => sum + ringArea(hole), 0));
+    const height = building.outline.tags.height;
+    const partCount = building.parts.length + (building.ground ? 1 : 0);
+    const title = tagsOnly ? 'Building already mapped here' : plan.buildings.length > 1 ? `Building ${index + 1}` : 'Building';
+    const detail = tagsOnly
+      ? 'Shape unchanged. Adds address, name and levels.'
+      : `${area} m², ${height ? `${height} m high` : 'no height'}${building.flat || !partCount ? ', no parts' : `, ${partCount} part${partCount === 1 ? '' : 's'}`}`;
+    const card = make('div', { display: 'flex', flexDirection: 'column', gap: '2px' });
+    card.appendChild(composeCardTop(composeThumb(shape, holes, tagsOnly || building.main ? 'in' : 'own'), title, detail));
+    const filled = Object.entries(building.outline.tags).filter(([key]) => FILL_KEYS.includes(key));
+    if (filled.length) {
+      card.appendChild(make('div', { marginLeft: '54px', color: INK.muted, fontSize: '12px' }, filled.map(([key, value]) => `${key.replace('addr:', '')}=${value}`).join(' · ')));
     }
+    section.appendChild(card);
+  });
+  if (plan.ignored.length) {
+    section.appendChild(composeEffect(`Left out: ${plan.ignored.length} footprint${plan.ignored.length === 1 ? '' : 's'}`, STATE_COLORS.out));
   }
+}
 
-  heading('Footprints');
-  compose.bases.forEach((entry) => {
-    const mode = compose.mode.get(entry.item.key);
-    const row = make('div', { margin: '4px 0 2px', padding: '3px 4px', borderRadius: '4px', background: 'rgba(255,255,255,0.06)' });
-    // The drawing is the footprint itself in the look of its state, the same look the map overlay uses.
-    const state: FootprintState = mode === 'in' ? 'in' : mode === 'apart' ? 'own' : 'out';
-    const house = houseNumberOf(entry.item);
-    const head = make('div', { display: 'flex', alignItems: 'center', gap: '8px' });
-    head.append(composeThumb(entry.item.ring, [], state), make('span', null, `${composeHeightLabel(entry.item)} · ${entry.item.code} · ${Math.round(entry.item.area)} m²${house ? ` · no. ${house}` : ''}`));
-    if (entry.promoted) {
-      head.appendChild(
-        composeLink('Use as part again', 'This footprint is mapped as a building of its own. Click to make it a part again.', () => {
-          composeTogglePromoted(entry.item.key);
-          composeRefresh();
-        }),
-      );
-    }
-    row.appendChild(head);
-    const modes = make('div', { display: 'flex', gap: '4px', marginTop: '3px' });
-    [['in', 'In this building', STATE_COLORS.in], ['apart', 'Own building', STATE_COLORS.own], ['ignore', 'Leave out', STATE_COLORS.out]].forEach(([value, label, color]) => {
-      const button = make('button', {
-        padding: '2px 7px',
-        border: `1px solid ${mode === value ? color : '#666'}`,
-        borderRadius: '4px',
-        background: mode === value ? color : 'transparent',
-        color: mode === value ? '#04121f' : '#fff',
-        cursor: 'pointer',
-        font: '12px sans-serif',
-      }, label);
-      button.addEventListener('click', () => {
-        compose.mode.set(entry.item.key, value);
+const BASE_OPTIONS: [string, string, FootprintState][] = [['in', 'In the building', 'in'], ['apart', 'Own building', 'own'], ['ignore', 'Leave out', 'out']];
+
+/** One base with the footprints standing on it. */
+function composeBaseRows(section: HTMLElement, entry: BaseEntry, where: string) {
+  const mode = compose.mode.get(entry.item.key) ?? 'ignore';
+  const state: FootprintState = mode === 'in' ? 'in' : mode === 'apart' ? 'own' : 'out';
+  const house = houseNumberOf(entry.item);
+  const card = composeCard(entry.item.key, false);
+  const side = entry.promoted
+    ? composeLink('Use as part again', 'This footprint is mapped as a building of its own. Click to make it a part again.', () => {
+        composeTogglePromoted(entry.item.key);
         composeRefresh();
-      });
-      modes.appendChild(button);
-    });
-    row.appendChild(modes);
-    row.appendChild(
-      make('div', { color: '#aaa', fontSize: '12px', marginTop: '2px' },
-        mode === 'in' ? 'Mapped as the outline of the building.' : mode === 'apart' ? 'Mapped as a separate building of its own.' : 'Not mapped.'),
+      })
+    : undefined;
+  card.appendChild(
+    composeCardTop(
+      composeThumb(entry.item.ring, [], state),
+      `${composeHeightLabel(entry.item)}, ${Math.round(entry.item.area)} m²`,
+      `${entry.item.code}${house ? `, no. ${house}` : ''}${where ? `, ${where}` : ''}`,
+      side,
+    ),
+  );
+  card.appendChild(
+    composeSegmented(`Footprint ${composeHeightLabel(entry.item)}`, BASE_OPTIONS, mode, (value) => {
+      compose.mode.set(entry.item.key, value);
+      composeRefresh();
+    }),
+  );
+  card.appendChild(
+    composeEffect(mode === 'in' ? 'Mapped as the outline of the building.' : mode === 'apart' ? 'Mapped as a separate building of its own.' : 'Not mapped.', STATE_COLORS[state]),
+  );
+  section.appendChild(card);
+
+  entry.parts.forEach((part) => {
+    const kind = CONFIG.partKinds[part.code] || 'part';
+    const optional = partUse(part.code) === 'optional';
+    const split = compose.split.has(part.key);
+    const included = compose.include.has(part.key);
+    const baseOff = mode === 'ignore';
+    const partState: FootprintState = baseOff ? 'out' : split ? 'own' : included ? 'in' : 'out';
+    const current = split ? 'own' : included ? 'in' : 'out';
+    const rest = baseOff ? null : ringDifference(entry.item.ring, part.ring);
+    const lost = Math.round(part.area);
+    const row = composeCard(part.key, true);
+    const promote = composeLink(
+      'Use as building',
+      'Map this footprint as the building, for when the footprint it stands on is only the lot or yard.',
+      (event) => {
+        event.preventDefault();
+        compose.split.delete(part.key);
+        composeTogglePromoted(part.key);
+        composeRefresh();
+      },
+      { disabled: baseOff },
     );
-    row.addEventListener('mouseenter', () => {
-      compose.focus = entry.item.key;
-    });
-    row.addEventListener('mouseleave', () => {
-      compose.focus = null;
-    });
-    panel.appendChild(row);
-    entry.parts.forEach((part) => {
-      const kind = CONFIG.partKinds[part.code] || 'part';
-      const optional = partUse(part.code) === 'optional';
-      const line = composeCheckbox(
-        `${composeHeightLabel(part)} · ${part.code} · ${Math.round(part.area)} m² · ${kind}`,
-        compose.include.has(part.key) || compose.split.has(part.key),
-        (checked) => {
-          if (checked) {
+    row.appendChild(composeCardTop(composeThumb(part.ring, [], partState, 36, 28), `${composeHeightLabel(part)}, ${lost} m²`, `${part.code}, ${kind}${optional && !included && !split ? ', off by default' : ''}`, promote));
+    row.appendChild(
+      composeSegmented(
+        `${part.code} ${composeHeightLabel(part)}`,
+        [['in', 'In the building', 'in'], ['own', rest || split ? 'Own building' : 'Own building', 'own'], ['out', 'Leave out', 'out']],
+        current,
+        (value) => {
+          if (value === 'in') {
             compose.include.add(part.key);
+            compose.split.delete(part.key);
             compose.cut.delete(part.key);
-          } else compose.include.delete(part.key);
+          } else if (value === 'own') {
+            compose.split.add(part.key);
+            compose.include.delete(part.key);
+            compose.cut.delete(part.key);
+          } else {
+            compose.include.delete(part.key);
+            compose.split.delete(part.key);
+          }
           composeRefresh();
         },
-        mode === 'ignore' || compose.split.has(part.key),
-        compose.split.has(part.key)
-          ? 'own building, cut from the base'
-          : compose.cut.has(part.key) && !compose.include.has(part.key)
-            ? 'left out and cut from the outline'
-            : optional && !compose.include.has(part.key)
-              ? 'off by default'
-              : '',
+        baseOff,
+      ),
+    );
+    const cut = compose.cut.has(part.key) && partState === 'out' && !baseOff;
+    if (partState === 'out' && !baseOff) {
+      row.appendChild(
+        composeCheckbox('Also cut it out of the outline', cut, (checked) => {
+          if (checked) compose.cut.add(part.key);
+          else compose.cut.delete(part.key);
+          composeRefresh();
+        }, !rest && !cut, !rest && !cut ? 'Only a part against the edge of its base can be cut out.' : ''),
       );
-      css(line, { marginLeft: '16px' });
-      const partState: FootprintState = compose.split.has(part.key) ? 'own' : compose.include.has(part.key) && mode !== 'ignore' ? 'in' : 'out';
-      line.insertBefore(composeThumb(part.ring, [], partState, 36, 28), line.firstChild);
-      const rest = mode === 'ignore' ? null : ringDifference(entry.item.ring, part.ring);
-      const split = compose.split.has(part.key);
-      const buttons = make('span', { display: 'inline-flex', gap: '4px', marginLeft: 'auto' });
-      const left = !compose.include.has(part.key) && !split;
-      const cut = compose.cut.has(part.key) && left;
-      buttons.append(
-        composeLink(
-          'Own building',
-          rest || split
-            ? 'Cut this footprint from its base and map it as a building of its own. The base keeps the rest of its shape as another building.'
-            : 'Only a part against the edge of its base can be made a building of its own.',
-          (event: Event) => {
-            event.preventDefault();
-            if (split) compose.split.delete(part.key);
-            else {
-              compose.split.add(part.key);
-              compose.cut.delete(part.key);
-            }
-            composeRefresh();
-          },
-          { active: split, disabled: mode === 'ignore' || (!rest && !split) },
-        ),
-        composeLink(
-          'Cut out',
-          rest || cut
-            ? 'Leave this footprint out of the map and also cut it from the outline of its base, so the base keeps only the rest.'
-            : left
-              ? 'Only a part against the edge of its base can be cut from its outline.'
-              : 'Leave the footprint out first to cut it from the outline.',
-          (event: Event) => {
-            event.preventDefault();
-            if (cut) compose.cut.delete(part.key);
-            else compose.cut.add(part.key);
-            composeRefresh();
-          },
-          { active: cut, disabled: mode === 'ignore' || !left || (!rest && !cut) },
-        ),
-        composeLink(
-          'Use as building',
-          'Map this footprint as the building, for when the footprint it stands on is only the lot or yard.',
-          (event: Event) => {
-            event.preventDefault();
-            compose.split.delete(part.key);
-            composeTogglePromoted(part.key);
-            composeRefresh();
-          },
-          { disabled: mode === 'ignore' },
-        ),
-      );
-      line.appendChild(buttons);
-      line.addEventListener('mouseenter', () => {
-        compose.focus = part.key;
-      });
-      line.addEventListener('mouseleave', () => {
-        compose.focus = null;
-      });
-      panel.appendChild(line);
-    });
+    }
+    let effect: string;
+    if (baseOff) effect = 'Its footprint is left out, so this one is not mapped.';
+    else if (partState === 'in') effect = `Stays inside the outline as a part, ${composeHeightLabel(part)} high.`;
+    else if (partState === 'own') effect = rest ? `Cut from the base and mapped as its own building. The base outline loses ${lost} m².` : 'Only a part against the edge of its base can be its own building.';
+    else effect = cut ? `Not mapped. The outline loses ${lost} m².` : 'Not mapped. The outline keeps its full shape.';
+    row.appendChild(composeEffect(effect, STATE_COLORS[partState]));
+    section.appendChild(row);
   });
+}
 
-  heading('Options');
-  panel.appendChild(
-    composeCheckbox('One building without parts', compose.flat, (checked) => {
+function composeFootprints(panel: HTMLElement) {
+  const section = composeSection(panel, 'Footprints');
+  const rootKey = (
+    compose.bases.find((entry) => entry.item.key === compose.primaryKey) ||
+    compose.bases.find((entry) => entry.parts.some((part) => part.key === compose.primaryKey)) ||
+    compose.bases[0]
+  )?.item.key;
+  const root = compose.bases.find((entry) => entry.item.key === rootKey);
+  if (root) composeBaseRows(section, root, 'where you clicked');
+  const others = compose.bases.filter((entry) => entry !== root);
+  if (others.length) {
+    section.appendChild(composeSubheading('Nearby'));
+    others.forEach((entry) => composeBaseRows(section, entry, `${Math.round(entry.item.distance)} m away`));
+  }
+}
+
+/** The address of the first building that has one, as the line the options show. */
+function composeAddressSummary(record: AddressRecord) {
+  const f = compose.fields;
+  const street = [f.street ? record.street : '', f.number ? record.number : ''].filter(Boolean).join(', ');
+  return [street, f.levels && record.levels ? `${record.levels} floors` : '', f.name ? record.name : ''].filter(Boolean).join(' · ') || 'nothing selected';
+}
+
+function composeOptions(panel: HTMLElement, plan: Plan | null) {
+  const section = composeSection(panel, 'Options');
+  section.appendChild(
+    composeCheckbox('One building, no parts', compose.flat, (checked) => {
       compose.flat = checked;
       composeRefresh();
     }),
   );
-  panel.appendChild(
+  section.appendChild(
     composeCheckbox('Address, name and levels', compose.tags, (checked) => {
       compose.tags = checked;
       composeRefresh();
     }),
   );
   if (plan && plan.unionInfo && plan.unionInfo.holes && plan.unionInfo.holes.length) {
-    panel.appendChild(
-      make('div', { color: '#ffb340', fontSize: '12px', padding: '2px 0' },
-        `The bases enclose a hole (${plan.unionInfo.holes.map((area) => `${area} m²`).join(', ')}). The outline becomes a multipolygon.`),
+    section.appendChild(
+      make('div', { color: INK.warn, fontSize: '12px' }, `The bases enclose a hole (${plan.unionInfo.holes.map((area) => `${area} m²`).join(', ')}). The outline becomes a multipolygon.`),
     );
   }
   if (plan && plan.unionInfo && plan.unionInfo.shown) {
@@ -473,7 +547,7 @@ export function composeRender() {
         }),
       );
     }
-    panel.appendChild(row);
+    section.appendChild(row);
   }
   compose.groups.forEach((group) => {
     const info = plan && plan.groupInfo.get(group.id);
@@ -503,85 +577,133 @@ export function composeRender() {
     row.addEventListener('mouseleave', () => {
       compose.focus = null;
     });
-    panel.appendChild(row);
+    section.appendChild(row);
   });
+}
 
+/** What to do about a building that is already mapped where the new one goes. */
+function composeExisting(panel: HTMLElement, plan: Plan | null) {
   const main = plan && plan.buildings.find((building) => building.main && building.existing);
-  if (main) {
-    heading('Building already here');
-    const existing = main.existing as ExistingPlan;
-    main.options.forEach((option) => {
-      const row = make('label', { display: 'flex', alignItems: 'flex-start', gap: '8px', padding: '3px 0', opacity: option.enabled ? '1' : '0.5' });
-      const radio = document.createElement('input');
-      radio.type = 'radio';
-      css(radio, controlStyle());
-      radio.name = 'building-picker-existing';
-      radio.checked = existing.action === option.value;
-      radio.disabled = !option.enabled;
-      radio.addEventListener('change', () => {
-        compose.existingAction = option.value;
-        composeRefresh();
-      });
-      const text = make('span', { flex: '1', minWidth: '0' });
-      text.appendChild(make('span', null, option.label));
-      if (!option.enabled && option.reason) text.appendChild(make('span', { display: 'block', color: '#ffb340', fontSize: '12px' }, option.reason));
-      row.append(radio, text);
-      panel.appendChild(row);
+  if (!main) return;
+  const section = composeSection(panel, 'Building already here');
+  const existing = main.existing as ExistingPlan;
+  main.options.forEach((option) => {
+    const row = make('label', { display: 'flex', alignItems: 'flex-start', gap: '8px', padding: '3px 0', opacity: option.enabled ? '1' : '0.5' });
+    const radio = document.createElement('input');
+    radio.type = 'radio';
+    radio.name = 'building-picker-existing';
+    css(radio, controlStyle());
+    radio.checked = existing.action === option.value;
+    radio.disabled = !option.enabled;
+    radio.addEventListener('change', () => {
+      compose.existingAction = option.value;
+      composeRefresh();
     });
-    if (existing.action === 'update' && existing.olds.length) {
-      panel.appendChild(
-        css(
-          composeCheckbox(`Remove its ${existing.olds.length} old part${existing.olds.length === 1 ? '' : 's'}`, existing.removeParts, (checked) => {
-            compose.removeParts = checked;
-            composeRefresh();
-          }, compose.flat, compose.flat ? 'always, without parts' : ''),
-          { marginLeft: '16px' },
-        ),
-      );
-    }
+    const text = make('span', { flex: '1', minWidth: '0' });
+    text.appendChild(make('span', null, option.label));
+    if (!option.enabled && option.reason) text.appendChild(make('span', { display: 'block', color: INK.warn, fontSize: '12px' }, option.reason));
+    row.append(radio, text);
+    section.appendChild(row);
+  });
+  if (existing.action === 'update' && existing.olds.length) {
+    section.appendChild(
+      css(
+        composeCheckbox(`Remove its ${existing.olds.length} old part${existing.olds.length === 1 ? '' : 's'}`, existing.removeParts, (checked) => {
+          compose.removeParts = checked;
+          composeRefresh();
+        }, compose.flat, compose.flat ? 'always, without parts' : ''),
+        { marginLeft: '22px' },
+      ),
+    );
   }
+}
 
+/** The address line with an Edit link that opens the list of fields. */
+function composeAddress(panel: HTMLElement, plan: Plan | null) {
+  const section = composeSection(panel);
   const withAddress = plan && plan.buildings.find((building) => building.address);
-  heading('Address and name');
+  const line = make('div', { display: 'flex', justifyContent: 'space-between', gap: '10px', alignItems: 'baseline' });
+  const label = make('span', { minWidth: '0' }, 'Address and name ');
   if (!compose.tags) {
-    panel.appendChild(make('div', { color: '#aaa', fontSize: '12px' }, 'Off: only the shape, building and source tags are written.'));
+    label.appendChild(make('small', { color: INK.muted }, 'off: only the shape, building and source tags are written'));
+    line.appendChild(label);
   } else if (!withAddress) {
-    panel.appendChild(make('div', { color: '#aaa', fontSize: '12px' }, 'The cadastre has no address for these footprints.'));
+    label.appendChild(make('small', { color: INK.muted }, 'the cadastre has none for these footprints'));
+    line.appendChild(label);
   } else {
     const record = withAddress.address as AddressRecord;
-    const labels: [string, string, string | number | null | undefined][] = [
-      ['street', 'Street', record.street],
-      ['number', 'Number', record.number],
-      ['suburb', 'Suburb', record.suburb],
-      ['city', 'City', `${CONFIG.city}${CONFIG.state ? `, ${CONFIG.state}` : ''}`],
-      ['postcode', 'Postcode', record.postcode],
-      ['levels', 'Floors', record.levels],
-      ['name', 'Name', record.name],
-    ];
-    const grid = make('div', { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(140px, 1fr))', columnGap: '10px' });
-    labels.forEach(([key, label, value]) => {
-      if (!value) return;
-      grid.appendChild(
-        composeCheckbox(`${label}: ${value}`, Boolean(compose.fields[key]), (checked) => {
-          compose.fields[key] = checked;
-          composeRefresh();
-        }),
-      );
-    });
-    panel.appendChild(grid);
+    label.appendChild(make('small', { color: INK.muted }, composeAddressSummary(record)));
+    line.append(
+      label,
+      composeLink(addressOpen ? 'Done' : 'Edit', 'Choose which address fields are written.', () => {
+        addressOpen = !addressOpen;
+        composeRefresh();
+      }),
+    );
+    section.appendChild(line);
+    if (addressOpen) {
+      const labels: [string, string, string | number | null | undefined][] = [
+        ['street', 'Street', record.street],
+        ['number', 'Number', record.number],
+        ['suburb', 'Suburb', record.suburb],
+        ['city', 'City', `${CONFIG.city}${CONFIG.state ? `, ${CONFIG.state}` : ''}`],
+        ['postcode', 'Postcode', record.postcode],
+        ['levels', 'Floors', record.levels],
+        ['name', 'Name', record.name],
+      ];
+      const grid = make('div', { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(140px, 1fr))', columnGap: '10px' });
+      labels.forEach(([key, name, value]) => {
+        if (!value) return;
+        grid.appendChild(
+          composeCheckbox(`${name}: ${value}`, Boolean(compose.fields[key]), (checked) => {
+            compose.fields[key] = checked;
+            composeRefresh();
+          }),
+        );
+      });
+      section.appendChild(grid);
+    }
     const taken = withAddress.existing && withAddress.existing.way ? (withAddress.existing.relation || withAddress.existing.way).tags : null;
     if (taken) {
       const clash = Object.entries(withAddress.outline.tags).filter(([key, value]) => FILL_KEYS.includes(key) && taken[key] && taken[key] !== value).map(([key]) => key);
-      if (clash.length) panel.appendChild(make('div', { color: '#ffb340', fontSize: '12px' }, `The building here already has a different ${clash.join(', ')}. It is kept.`));
+      if (clash.length) section.appendChild(make('div', { color: INK.warn, fontSize: '12px' }, `The building here already has a different ${clash.join(', ')}. It is kept.`));
     }
+    return;
   }
+  section.appendChild(line);
+}
 
-  if (plan) plan.notes.forEach((note) => panel.appendChild(make('div', { color: '#ffb340', margin: '6px 0' }, note)));
-  const buttons = make('div', { display: 'flex', gap: '6px', marginTop: '10px' });
-  const cancel = make('button', { padding: '5px 12px', border: '0', borderRadius: '4px', background: '#555', color: '#fff', cursor: 'pointer' }, 'Cancel');
+export function composeRender() {
+  const panel = compose.panel;
+  if (!panel) return;
+  if (!compose.open) {
+    panel.style.display = 'none';
+    return;
+  }
+  composePlace();
+  panel.style.display = 'block';
+  panel.textContent = '';
+  const plan = compose.plan;
+  const titleRow = make('div', { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: '8px', padding: '12px 14px 4px' });
+  titleRow.append(make('strong', { fontSize: '14px' }, `Building picker ${VERSION}`), make('span', { color: INK.muted, fontSize: '12px' }, 'Enter applies, Esc cancels'));
+  panel.appendChild(titleRow);
+
+  composeShortcuts(panel, plan);
+  composeResult(panel, plan);
+  composeFootprints(panel);
+  composeOptions(panel, plan);
+  composeExisting(panel, plan);
+  composeAddress(panel, plan);
+
+  if (plan && plan.notes.length) {
+    const notes = composeSection(panel);
+    plan.notes.forEach((note) => notes.appendChild(make('div', { color: INK.warn }, note)));
+  }
+  const foot = composeSection(panel);
+  css(foot, { flexDirection: 'row' });
+  const cancel = make('button', { padding: '8px 12px', border: `1px solid ${INK.line}`, borderRadius: '6px', background: 'transparent', color: INK.text, font: '600 13px system-ui, sans-serif', cursor: 'pointer' }, 'Cancel');
   cancel.addEventListener('click', composeClose);
-  buttons.append(cancel);
-  panel.appendChild(buttons);
+  foot.appendChild(cancel);
   if (!compose.checked) {
     compose.checked = true;
     composeSelfCheck();

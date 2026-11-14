@@ -1,6 +1,6 @@
 import { composeApply, composeClose } from './execute.js';
 import { composeRefresh, css } from './panel.js';
-import { compose } from './state.js';
+import { STATE_COLORS, compose } from './state.js';
 import { describe } from '../data/candidates.js';
 import { getContext } from '../editor/context.js';
 import { toast } from '../editor/toast.js';
@@ -8,9 +8,6 @@ import { ringContains } from '../geometry/local.js';
 import { mapNodeOf, swallow } from '../gestures/events.js';
 import { SVG_NS } from '../gestures/preview.js';
 import type { EditorContext, OsmEntity, Ring } from '../types.js';
-
-/** The look of each state of a footprint, shared by the map overlay and the panel. */
-export const STATE_COLORS = { in: '#4da3ff', own: '#2fd3a0', out: '#8e98a6' };
 
 export function composeDraw() {
   compose.frame = 0;

@@ -7,6 +7,9 @@ import { closedRing, ringArea, ringBounds } from '../geometry/local.js';
 // what to leave out, and what happens to a building already mapped there. The plan is
 // computed from data only. The map overlay, the summary and the edit all read that plan.
 
+/** The look of each state of a footprint, shared by the map overlay and the panel. */
+export const STATE_COLORS = { in: '#4da3ff', own: '#2fd3a0', out: '#8e98a6' };
+
 export const compose: ComposeState = {
   open: false,
   loc: null,
