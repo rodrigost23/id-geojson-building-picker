@@ -131,15 +131,22 @@ export function composeChips(options: number[], value: number | null | undefined
   return row;
 }
 
+/** Checkboxes and radio buttons: a fixed small size, so the editor's own input styling does not blow them up. */
+const controlStyle = () => ({ flex: 'none', width: '14px', height: '14px', margin: '2px 0 0', accentColor: STATE_COLORS.in });
+
 export function composeCheckbox(label: string, checked: boolean, onChange: (checked: boolean) => void, disabled?: boolean, hint?: string) {
-  const row = make('label', { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '6px', padding: '2px 0', cursor: disabled ? 'default' : 'pointer', opacity: disabled ? '0.5' : '1' });
+  const row = make('label', { display: 'flex', alignItems: 'flex-start', flexWrap: 'wrap', columnGap: '8px', rowGap: '2px', padding: '3px 0', cursor: disabled ? 'default' : 'pointer', opacity: disabled ? '0.5' : '1' });
   const box = document.createElement('input');
   box.type = 'checkbox';
   box.checked = Boolean(checked);
   box.disabled = Boolean(disabled);
+  css(box, controlStyle());
   box.addEventListener('change', () => onChange(box.checked));
-  row.append(box, make('span', null, label));
-  if (hint) row.appendChild(make('span', { color: '#ffb340', fontSize: '12px' }, hint));
+  // The label and its hint share one column, so the box stays beside the first line of text.
+  const text = make('span', { flex: '1 1 120px', minWidth: '0', overflowWrap: 'anywhere' });
+  text.appendChild(make('span', null, label));
+  if (hint) text.appendChild(make('span', { display: 'block', color: '#ffb340', fontSize: '12px' }, hint));
+  row.append(box, text);
   return row;
 }
 
@@ -264,7 +271,8 @@ export function composeRender() {
   panel.style.display = 'block';
   panel.textContent = '';
   const plan = compose.plan;
-  const heading = (text: string) => panel.appendChild(make('div', { fontWeight: 'bold', margin: '10px 0 3px', color: '#9ec9ff' }, text));
+  // Each section is told apart by a thin line above its heading.
+  const heading = (text: string) => panel.appendChild(make('div', { fontWeight: 'bold', margin: '12px 0 4px', padding: '10px 0 0', borderTop: '1px solid #3a3a3a', color: '#e8ecf1' }, text));
   const titleRow = make('div', { display: 'flex', justifyContent: 'space-between', alignItems: 'center' });
   titleRow.append(make('span', { fontWeight: 'bold' }, `Building picker ${VERSION}`), make('span', { color: '#aaa', fontSize: '12px' }, 'Enter applies, Esc cancels'));
   panel.appendChild(titleRow);
@@ -503,9 +511,10 @@ export function composeRender() {
     heading('Building already here');
     const existing = main.existing as ExistingPlan;
     main.options.forEach((option) => {
-      const row = make('label', { display: 'flex', alignItems: 'center', gap: '6px', padding: '2px 0', opacity: option.enabled ? '1' : '0.5' });
+      const row = make('label', { display: 'flex', alignItems: 'flex-start', gap: '8px', padding: '3px 0', opacity: option.enabled ? '1' : '0.5' });
       const radio = document.createElement('input');
       radio.type = 'radio';
+      css(radio, controlStyle());
       radio.name = 'building-picker-existing';
       radio.checked = existing.action === option.value;
       radio.disabled = !option.enabled;
@@ -513,8 +522,10 @@ export function composeRender() {
         compose.existingAction = option.value;
         composeRefresh();
       });
-      row.append(radio, make('span', null, option.label));
-      if (!option.enabled && option.reason) row.appendChild(make('span', { color: '#ffb340', fontSize: '12px' }, option.reason));
+      const text = make('span', { flex: '1', minWidth: '0' });
+      text.appendChild(make('span', null, option.label));
+      if (!option.enabled && option.reason) text.appendChild(make('span', { display: 'block', color: '#ffb340', fontSize: '12px' }, option.reason));
+      row.append(radio, text);
       panel.appendChild(row);
     });
     if (existing.action === 'update' && existing.olds.length) {
@@ -547,7 +558,7 @@ export function composeRender() {
       ['levels', 'Floors', record.levels],
       ['name', 'Name', record.name],
     ];
-    const grid = make('div', { display: 'grid', gridTemplateColumns: '1fr 1fr', columnGap: '10px' });
+    const grid = make('div', { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(140px, 1fr))', columnGap: '10px' });
     labels.forEach(([key, label, value]) => {
       if (!value) return;
       grid.appendChild(
