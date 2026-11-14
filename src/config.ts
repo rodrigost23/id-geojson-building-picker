@@ -1,7 +1,10 @@
 import type { AddressFields } from './compose/types.js';
 import type { Tags } from './types.js';
 
-export const VERSION = '0.13.2';
+import { version } from '../package.json';
+
+/** The version in package.json, which is also the header version of the built userscript. */
+export const VERSION: string = version;
 
 /** The modifier keys a mouse event reports. */
 export type ModifierKey = 'altKey' | 'ctrlKey' | 'shiftKey' | 'metaKey';
