@@ -102,10 +102,7 @@ export const CONFIG = {
   /** Searches kept in the browser. The oldest are dropped first. */
   cacheMaxSearches: 3000,
   /** A footprint under the click that is larger than the search radius is searched whole, up to this far from its center. */
-  maxWidenMeters: 150,
-  /** A part that covers at least this share of the footprint it stands on fills it: only slivers would be left of it. */
-  fillShare: 0.85,
-  /** Existing nodes closer than this to a new vertex are kept instead of replaced. */
+  maxWidenMeters: 150,  /** Existing nodes closer than this to a new vertex are kept instead of replaced. */
   reuseNodeMeters: 0.5,
   /** A new vertex closer than this to an existing building node becomes that same node. */
   snapMeters: 0.3,

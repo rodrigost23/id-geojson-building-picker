@@ -1,6 +1,4 @@
 import { compose } from './state.js';
-import { CONFIG } from '../config.js';
-import { shareInside } from '../data/candidates.js';
 import { closedRing } from '../geometry/local.js';
 import { ringDifference } from '../geometry/rings.js';
 import type { Candidate, Ring } from '../types.js';
@@ -114,25 +112,26 @@ export function composeCanReshape(part: Candidate): boolean {
 }
 
 /**
- * Whether a part covers nearly all of the footprint that starts its building. Splitting it off would leave only
- * slivers behind, so what it can do instead is become the building itself.
+ * Whether a part can be used as the building itself: it stands in a building that is mapped, and that building starts
+ * from a footprint of the base kind.
  */
-export function composeFillsRoot(part: Candidate): boolean {
+export function composeCanStandAlone(part: Candidate): boolean {
   const parent = compose.parent.get(part.key);
-  if (!parent || !composeActive(parent) || compose.split.has(part.key)) return false;
-  const rootKey = composeBuildingRoot(part.key);
-  const root = composeItemOf(rootKey);
-  return Boolean(root && composeIsBase(rootKey) && part.area / root.area >= CONFIG.fillShare && shareInside(part, root) >= 0.95);
+  return Boolean(parent && composeActive(parent) && !compose.split.has(part.key) && composeIsBase(composeBuildingRoot(part.key)));
 }
 
 /**
- * A part that fills its base becomes the building: the base is left out and the part is mapped in its place, with
- * what stands on it. The base can be taken back with its own icon.
+ * A part becomes the building: everything it stands on is left out, up to the base, and the part is mapped in its
+ * place with what stands on it. Nothing is cut out of the footprints it stood on, because they are not mapped. The
+ * base can be taken back with its own icon.
  */
 export function composeStandAlone(key: string) {
-  const rootKey = composeBuildingRoot(key);
-  if (!composeIsBase(rootKey)) return;
-  compose.mode.set(rootKey, 'ignore');
+  const chain: string[] = [];
+  for (let up = compose.parent.get(key); up; up = compose.parent.get(up)) chain.push(up);
+  chain.forEach((up) => {
+    if (composeIsBase(up)) compose.mode.set(up, 'ignore');
+    else composeSetPart(up, 'out');
+  });
   composeSetPart(key, 'in');
 }
 

@@ -1,4 +1,4 @@
-import { composeActive, composeCanReshape, composeChildren, composeFillsRoot, composeLosses, composeOwners, composePartState, composeSetBase, composeSetPart, composeSplit, composeStandAlone, composeToggle, composeUnsplit } from './choices.js';
+import { composeActive, composeCanReshape, composeCanStandAlone, composeChildren, composeLosses, composeOwners, composePartState, composeSetBase, composeSetPart, composeSplit, composeStandAlone, composeToggle, composeUnsplit } from './choices.js';
 import type { Losses } from './choices.js';
 import { composeDraw } from './draw.js';
 import { composeClose } from './execute.js';
@@ -256,7 +256,7 @@ export function composeThumb(outer: Ring, holes: Ring[], tone: Tone, width = 34,
   return svg;
 }
 
-type GlyphKind = 'in' | 'out' | 'cut' | 'split' | 'undo';
+type GlyphKind = 'in' | 'out' | 'cut' | 'split' | 'undo' | 'own';
 
 /**
  * The icons. One solid block is in the building, a dashed block is left out, a solid block with a dashed notch is
@@ -288,7 +288,11 @@ function composeGlyph(kind: GlyphKind, color: string): SVGSVGElement {
     });
   if (kind === 'in') block(1.5, 13, color);
   else if (kind === 'out') block(1.5, 13, 'none', '2.5 2');
-  else if (kind === 'split') {
+  else if (kind === 'own') {
+    // A solid block over a dashed one: the part is the building and what it stood on is left out.
+    block(1.5, 13, 'none', '2.5 2');
+    add('rect', { x: '5', y: '4', width: '6', height: '6', rx: '1', fill: color, 'fill-opacity': '0.35', stroke: color, 'stroke-width': '1.5' });
+  } else if (kind === 'split') {
     block(1.5, 6, color);
     block(9, 5.5, 'none');
   } else if (kind === 'cut') {
@@ -341,7 +345,7 @@ function composeStateButtons(label: string, options: StateOption[], current: Sta
 }
 
 /** An action button next to the states: split a part off, or take a split back. Dashed, in the color of the building it leads to. */
-function composeActionButton(kind: 'split' | 'undo', tone: Tone, title: string, onClick: () => void) {
+function composeActionButton(kind: 'split' | 'undo' | 'own', tone: Tone, title: string, onClick: () => void) {
   const color = toneColor(tone);
   const button = make('button', {
     width: '30px',
@@ -658,10 +662,11 @@ function composeFootprints(panel: HTMLElement, plan: Plan | null) {
       );
       if (reshape) {
         holder.appendChild(composeActionButton('split', next, 'Split off: make it a building of its own', refresh(() => composeSplit(item.key))));
-      } else if (composeFillsRoot(item)) {
-        holder.appendChild(composeActionButton('split', next, 'Use it as the building: it fills the footprint it stands on, so that footprint is left out', refresh(() => composeStandAlone(item.key))));
       } else if (composeParentActive(item)) {
         holder.appendChild(composeRefusedButton('Cannot be split off or cut out: it is not against the edge of the footprint it stands on, so what is left would not be one shape.'));
+      }
+      if (composeCanStandAlone(item)) {
+        holder.appendChild(composeActionButton('own', next, 'Use it as the building: what it stands on is left out, and nothing is cut out of it', refresh(() => composeStandAlone(item.key))));
       }
       control = holder;
     }

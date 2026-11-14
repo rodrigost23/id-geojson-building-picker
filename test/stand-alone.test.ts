@@ -3,8 +3,8 @@ import { describe, it, vi } from 'vitest';
 import { api } from './api';
 import { check, mkctx } from './helpers';
 
-// A part that covers almost all of its base, leaving two slivers: nothing can be split off it, so it can become the
-// building itself. A part in the middle of a big base keeps the dimmed button with the reason.
+// A part can be used as the building: what it stands on is left out and nothing is cut out of it. This works on a
+// part that cannot be split off, which shows a dimmed button with the reason.
 
 vi.mock('../src/editor/context.js', () => ({ getContext: () => globalThis.__ctx, installContextHook: () => {} }));
 
@@ -40,16 +40,17 @@ function start() {
 }
 const row = (panel, key) => panel.querySelector(`[data-focus-key="${key}"]`);
 
-describe('a part that fills its base', () => {
-  it('cannot be split off, and is known to fill the footprint it stands on', () => {
+describe('using a part as the building', () => {
+  it('is offered on every part that stands in a mapped building, even when it cannot be split off', () => {
     start();
-    const g = list()[1];
-    check('the leftover of the base is not one shape', !api.composeCanReshape(g));
-    check('the part fills its base', api.composeFillsRoot(g));
-    check('the tower on it does not', !api.composeFillsRoot(list()[2]));
+    const [base, wide, tower] = list();
+    check('the wide part cannot be split off', !api.composeCanReshape(wide));
+    check('the tower cannot be split off either', !api.composeCanReshape(tower));
+    check('both can be used as the building', api.composeCanStandAlone(wide) && api.composeCanStandAlone(tower));
+    check('the base is not a part, so it cannot', !api.composeCanStandAlone(base));
   });
 
-  it('offers to use it as the building, and that leaves the base out and the part in with what stands on it', () => {
+  it('turns the wide part into the building, with what stands on it, and the base can be taken back', () => {
     const panel = start();
     const button = [...row(panel, 'G').querySelectorAll('button')].find((b) => /Use it as the building/.test(b.title));
     check('the card of the part has the button', Boolean(button));
@@ -63,10 +64,21 @@ describe('a part that fills its base', () => {
     check('the base can be taken back', api.composePartState('G') === 'in' && C.mode.get('B') === 'in');
   });
 
-  it('shows the button dimmed, with the reason, on a part that cannot be split off and does not fill its base', () => {
+  it('turns the tower into the building, leaving out everything it stands on, with no hole made anywhere', () => {
     const panel = start();
-    const refused = [...row(panel, 'Y').querySelectorAll('button')].find((b) => /not against the edge/.test(b.title));
-    check('the tower has a dimmed button', Boolean(refused) && refused.getAttribute('aria-disabled') === 'true');
-    check('and the part that fills its base has none', ![...row(panel, 'G').querySelectorAll('button')].some((b) => /not against the edge/.test(b.title)));
+    const button = [...row(panel, 'Y').querySelectorAll('button')].find((b) => /Use it as the building/.test(b.title));
+    button.click();
+    check('the base and the wide part are left out', C.mode.get('B') === 'ignore' && api.composePartState('G') === 'out');
+    const plan = api.composePlan(ctx);
+    check('one building with the outline of the tower', plan.ok && plan.buildings.length === 1 && Math.abs(api.ringArea(plan.buildings[0].outline.ring) - list()[2].area) < 1);
+    check('nothing was cut out', plan.cut.length === 0);
+  });
+
+  it('still shows the dimmed split button, with the reason, on a part that cannot be split off', () => {
+    const panel = start();
+    ['G', 'Y'].forEach((key) => {
+      const refused = [...row(panel, key).querySelectorAll('button')].find((b) => /not against the edge/.test(b.title));
+      check(`${key} has a dimmed button`, Boolean(refused) && refused.getAttribute('aria-disabled') === 'true');
+    });
   });
 });
