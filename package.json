@@ -8,11 +8,16 @@
     "dev": "vite",
     "build": "vite build",
     "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
     "fetch-fixtures": "node scripts/fetch-fixtures.mjs"
   },
   "devDependencies": {
+    "@openstreetmap/id": "^2.42.3",
+    "jsdom": "^31.0.1",
     "typescript": "^7.0.2",
     "vite": "^8.3.8",
-    "vite-plugin-monkey": "^8.1.1"
+    "vite-plugin-monkey": "^8.1.1",
+    "vitest": "^5.1.0"
   }
 }

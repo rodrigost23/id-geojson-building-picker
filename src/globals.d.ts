@@ -12,8 +12,5 @@ declare global {
     context?: any;
     id?: any;
     __buildingPickerContext?: any;
-    /** Test hooks. */
-    __buildingPickerExpose?: boolean;
-    __buildingPickerApi?: Record<string, unknown>;
   }
 }
