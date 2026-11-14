@@ -2,7 +2,7 @@
 import { composeApplyHit, composeDraw, composeOnPointer, composeStepFor, composeToggleAt } from '../src/compose/draw.js';
 import { composeApply, composeClose } from '../src/compose/execute.js';
 import { composeEnsureUi, composeHighlightRow, composeOpen, composeRefresh, composeRender } from '../src/compose/panel.js';
-import { composeCanReshape, composeLosses, composeNormalize, composeOwners, composePartState, composeSetBase, composeSetPart, composeSplit, composeToggle, composeUnsplit } from '../src/compose/choices.js';
+import { composeCanReshape, composeFillsRoot, composeStandAlone, composeLosses, composeNormalize, composeOwners, composePartState, composeSetBase, composeSetPart, composeSplit, composeToggle, composeUnsplit } from '../src/compose/choices.js';
 import { composeInit, composePlan } from '../src/compose/plan.js';
 import { composePlanFor, composeShortcutApply, composeSummary, shortcutState } from '../src/compose/shortcuts.js';
 import { compose } from '../src/compose/state.js';
@@ -58,6 +58,8 @@ export const api = {
   composeApply,
   composeClose,
   composeCanReshape,
+  composeFillsRoot,
+  composeStandAlone,
   composeLosses,
   composeNormalize,
   composeOwners,

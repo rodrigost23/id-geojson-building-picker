@@ -1,4 +1,6 @@
 import { compose } from './state.js';
+import { CONFIG } from '../config.js';
+import { shareInside } from '../data/candidates.js';
 import { closedRing } from '../geometry/local.js';
 import { ringDifference } from '../geometry/rings.js';
 import type { Candidate, Ring } from '../types.js';
@@ -109,6 +111,29 @@ export function composeCanReshape(part: Candidate): boolean {
   if (!parent || !composeActive(parent) || compose.split.has(part.key)) return false;
   const root = composeItemOf(composeBuildingRoot(part.key));
   return Boolean(root && ringDifference(root.ring, part.ring));
+}
+
+/**
+ * Whether a part covers nearly all of the footprint that starts its building. Splitting it off would leave only
+ * slivers behind, so what it can do instead is become the building itself.
+ */
+export function composeFillsRoot(part: Candidate): boolean {
+  const parent = compose.parent.get(part.key);
+  if (!parent || !composeActive(parent) || compose.split.has(part.key)) return false;
+  const rootKey = composeBuildingRoot(part.key);
+  const root = composeItemOf(rootKey);
+  return Boolean(root && composeIsBase(rootKey) && part.area / root.area >= CONFIG.fillShare && shareInside(part, root) >= 0.95);
+}
+
+/**
+ * A part that fills its base becomes the building: the base is left out and the part is mapped in its place, with
+ * what stands on it. The base can be taken back with its own icon.
+ */
+export function composeStandAlone(key: string) {
+  const rootKey = composeBuildingRoot(key);
+  if (!composeIsBase(rootKey)) return;
+  compose.mode.set(rootKey, 'ignore');
+  composeSetPart(key, 'in');
 }
 
 export function composeSetBase(key: string, on: boolean) {

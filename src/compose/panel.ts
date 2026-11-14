@@ -1,4 +1,4 @@
-import { composeCanReshape, composeChildren, composeLosses, composeOwners, composePartState, composeSetBase, composeSetPart, composeSplit, composeToggle, composeUnsplit } from './choices.js';
+import { composeActive, composeCanReshape, composeChildren, composeFillsRoot, composeLosses, composeOwners, composePartState, composeSetBase, composeSetPart, composeSplit, composeStandAlone, composeToggle, composeUnsplit } from './choices.js';
 import type { Losses } from './choices.js';
 import { composeDraw } from './draw.js';
 import { composeClose } from './execute.js';
@@ -367,6 +367,33 @@ function composeActionButton(kind: 'split' | 'undo', tone: Tone, title: string, 
   return button;
 }
 
+/** The place of a split button that cannot be used, dimmed, with the reason when the cursor rests on it. */
+function composeRefusedButton(reason: string) {
+  const button = make('button', {
+    width: '30px',
+    height: '26px',
+    display: 'grid',
+    placeItems: 'center',
+    padding: '0',
+    border: `1px dashed ${toneColor(0)}`,
+    borderRadius: '6px',
+    background: 'transparent',
+    opacity: '0.35',
+    cursor: 'default',
+  });
+  button.appendChild(composeGlyph('split', toneColor(0)));
+  button.title = reason;
+  button.setAttribute('aria-label', reason);
+  button.setAttribute('aria-disabled', 'true');
+  return button;
+}
+
+/** Whether what a part stands on is in a building. */
+function composeParentActive(item: Candidate) {
+  const parent = compose.parent.get(item.key);
+  return Boolean(parent && composeActive(parent));
+}
+
 /** One block of the panel, told apart from the previous one by a line. */
 function composeSection(panel: HTMLElement, title?: string): HTMLElement {
   const section = make('div', {
@@ -629,7 +656,13 @@ function composeFootprints(panel: HTMLElement, plan: Plan | null) {
       holder.appendChild(
         composeStateButtons(`${item.code} ${composeHeightLabel(item)}`, options, state === 'cut' ? 'cut' : state === 'in' ? 'in' : 'out', (picked) => refresh(() => composeSetPart(item.key, picked))()),
       );
-      if (reshape) holder.appendChild(composeActionButton('split', next, 'Split off: make it a building of its own', refresh(() => composeSplit(item.key))));
+      if (reshape) {
+        holder.appendChild(composeActionButton('split', next, 'Split off: make it a building of its own', refresh(() => composeSplit(item.key))));
+      } else if (composeFillsRoot(item)) {
+        holder.appendChild(composeActionButton('split', next, 'Use it as the building: it fills the footprint it stands on, so that footprint is left out', refresh(() => composeStandAlone(item.key))));
+      } else if (composeParentActive(item)) {
+        holder.appendChild(composeRefusedButton('Cannot be split off or cut out: it is not against the edge of the footprint it stands on, so what is left would not be one shape.'));
+      }
       control = holder;
     }
     return composeRow({
