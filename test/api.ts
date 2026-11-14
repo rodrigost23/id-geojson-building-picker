@@ -1,7 +1,7 @@
 // The functions the suites call, gathered in one object so a suite reads api.name.
 import { composeStepFor, composeToggleAt } from '../src/compose/draw.js';
 import { composeApply, composeClose } from '../src/compose/execute.js';
-import { composeEnsureUi, composeHighlightRow, composeRender } from '../src/compose/panel.js';
+import { composeEnsureUi, composeHighlightRow, composeOpen, composeRefresh, composeRender } from '../src/compose/panel.js';
 import { composeCanReshape, composeLosses, composeNormalize, composeOwners, composePartState, composeSetBase, composeSetPart, composeSplit, composeToggle, composeUnsplit } from '../src/compose/choices.js';
 import { composeInit, composePlan } from '../src/compose/plan.js';
 import { composePlanFor, composeShortcutApply, composeSummary, shortcutState } from '../src/compose/shortcuts.js';
@@ -69,6 +69,8 @@ export const api = {
   composeToggleAt,
   composeStepFor,
   composeHighlightRow,
+  composeOpen,
+  composeRefresh,
   composePlanFor,
   composeShortcutApply,
   composeSummary,

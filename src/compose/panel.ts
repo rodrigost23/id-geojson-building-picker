@@ -3,7 +3,7 @@ import type { Losses } from './choices.js';
 import { composeDraw } from './draw.js';
 import { composeClose } from './execute.js';
 import { composePlan } from './plan.js';
-import { composePlanFor, composeShortcutApply, composeSummary, shortcutState } from './shortcuts.js';
+import { composePlanFor, composeShortcutApply, shortcutState } from './shortcuts.js';
 import type { ShortcutKind } from './shortcuts.js';
 import { BUILDING_COLORS, buildingColor, buildingName, compose } from './state.js';
 import { CONFIG, VERSION } from '../config.js';
@@ -64,9 +64,10 @@ let addressOpen = false;
 /** Every choice the panel holds, as text. Comparing it with the text from when the panel opened tells whether anything was changed. */
 function composeSignature() {
   const entries = (map: Map<string, unknown>) => [...map.entries()].map(([key, value]) => `${key}=${String(value)}`).sort().join(',');
-  const keys = (set: Set<string>) => [...set].sort().join(',');
+  // What each part is, and not how it got there: a part chosen for and put back as it was is no change.
+  const parts = compose.bases.flatMap((entry) => entry.parts).map((part) => `${part.key}=${composePartState(part.key)}`).sort().join(',');
   return [
-    entries(compose.mode), keys(compose.include), keys(compose.touched), keys(compose.split), keys(compose.cut),
+    entries(compose.mode), parts,
     compose.flat, compose.tags, compose.keepHoles, compose.unionBases, compose.unionHeight, entries(compose.groupOn), entries(compose.groupHeight),
     compose.existingAction, compose.removeParts, JSON.stringify(compose.fields),
   ].join('|');
@@ -460,48 +461,48 @@ export function composeHighlightRow(key: string | null) {
 }
 
 /**
- * The presets at the top. Each one applies at once with one change from the defaults, so they
- * are only offered while nothing below has been changed. Hovering one previews it on the map
- * without touching the panel state.
+ * The presets, in the footer just above Apply, as one compact row. Each one applies at once with one change from the
+ * defaults, so they are only offered while nothing has been changed. They live in the footer and not in the body so
+ * that when they go away nothing that is being clicked moves: the list stays where it is, and only the footer shrinks.
+ * Hovering one previews it on the map, in the summary and on the Apply button, without touching the panel state.
  */
-function composeShortcuts(panel: HTMLElement, plan: Plan | null) {
+function composeShortcutRow(plan: Plan | null, show: (plan: Plan | null) => void): HTMLElement | null {
   const ctx = getContext();
-  if (!ctx || composeSignature() !== baseline) return;
-  const section = composeSection(panel, 'Apply in one click');
-  const idle = 'Applies right away. Change anything below and these go away.';
-  const hint = make('div', { color: INK.muted, fontSize: '12px', minHeight: '16px' }, idle);
+  if (!ctx || composeSignature() !== baseline) return null;
+  const row = make('div', { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px' });
+  row.setAttribute('data-presets', '');
+  row.appendChild(make('span', { color: INK.muted, fontSize: '12px' }, 'Apply as'));
   const preview = (kind: ShortcutKind | null) => {
     compose.plan = kind ? composePlanFor(ctx, kind) : composePlan(ctx);
-    hint.textContent = kind ? `Preview: ${composeSummary(compose.plan)}` : idle;
+    show(compose.plan);
   };
-  const defs: [ShortcutKind, string][] = [
-    ['flat', 'As one building'],
-    ['geometry', 'Geometry only'],
-    ['address', 'Address only, keep shape'],
-    ['update', 'Update existing'],
+  const defs: [ShortcutKind, string, string][] = [
+    ['flat', 'One building', 'Map the building without parts, and apply now.'],
+    ['geometry', 'Geometry only', 'No address, name or levels, and apply now.'],
+    ['address', 'Address only', 'Add address, name and levels to the building already mapped, keep its shape, and apply now.'],
+    ['update', 'Update existing', 'Give the building already mapped the new outline, and apply now.'],
   ];
-  const grid = make('div', { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' });
-  defs.forEach(([kind, label]) => {
+  defs.forEach(([kind, label, tip]) => {
     const state = shortcutState(ctx, kind, plan);
     if (!state.shown) return;
     const button = make('button', {
-      padding: '8px 10px',
+      padding: '3px 10px',
       border: `1px solid ${INK.line}`,
-      borderRadius: '6px',
+      borderRadius: '999px',
       background: 'transparent',
       color: INK.text,
       cursor: state.enabled ? 'pointer' : 'not-allowed',
       opacity: state.enabled ? '1' : '0.4',
-      font: '500 13px system-ui, sans-serif',
+      font: '12px system-ui, sans-serif',
     }, label);
     button.disabled = !state.enabled;
-    if (!state.enabled && state.reason) button.title = state.reason;
+    button.title = state.enabled ? tip : state.reason || tip;
     button.addEventListener('click', () => composeShortcutApply(kind));
     ['mouseenter', 'focus'].forEach((name) => button.addEventListener(name, () => preview(kind)));
     ['mouseleave', 'blur'].forEach((name) => button.addEventListener(name, () => preview(null)));
-    grid.appendChild(button);
+    row.appendChild(button);
   });
-  section.append(grid, hint);
+  return row;
 }
 
 /** The text of the apply button: what it will do with the choices as they are now. */
@@ -886,14 +887,15 @@ export function composeRender() {
   const body = make('div', { flex: '1 1 auto', minHeight: '0', overflowY: 'auto' });
   body.setAttribute('data-body', '');
   panel.appendChild(body);
-  composeShortcuts(body, plan);
   composeFootprints(body, plan);
   composeOptions(body, plan);
   composeExisting(body, plan);
   composeAddress(body, plan);
 
   const foot = make('div', { flex: 'none', display: 'flex', flexDirection: 'column', gap: '8px', padding: '10px 14px 12px', borderTop: `1px solid ${INK.line}`, background: INK.slab });
-  foot.appendChild(composeOutcome(plan));
+  // What will happen is one slot that can be filled again, so a preview can show its own result there.
+  const outcome = make('div');
+  outcome.appendChild(composeOutcome(plan));
   const actions = make('div', { display: 'flex', gap: '8px' });
   const cancel = make('button', { padding: '8px 12px', border: `1px solid ${INK.line}`, borderRadius: '6px', background: 'transparent', color: INK.text, font: '600 13px system-ui, sans-serif', cursor: 'pointer' }, 'Cancel');
   cancel.addEventListener('click', composeClose);
@@ -912,7 +914,12 @@ export function composeRender() {
   apply.disabled = !ready;
   apply.addEventListener('click', () => composeShortcutApply('add'));
   actions.append(cancel, apply);
-  foot.appendChild(actions);
+  const showing = (shown: Plan | null) => {
+    outcome.replaceChildren(composeOutcome(shown));
+    apply.textContent = shown && shown.buildings.length ? composeApplyLabel(shown) : 'Nothing to apply';
+  };
+  const presets = composeShortcutRow(plan, showing);
+  foot.append(outcome, ...(presets ? [presets] : []), actions);
   panel.appendChild(foot);
   body.scrollTop = scrolled;
   if (!compose.checked) {
