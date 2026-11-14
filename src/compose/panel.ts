@@ -13,7 +13,7 @@ import { mapNodeOf } from '../gestures/events.js';
 import { SVG_NS } from '../gestures/preview.js';
 import { FILL_KEYS } from '../osm/address-tags.js';
 import { heightValue } from '../osm/tags.js';
-import type { Candidate } from '../types.js';
+import type { Candidate, Ring } from '../types.js';
 import type { AddressRecord, ExistingPlan, Plan } from './types.js';
 
 // Panel. Every style goes through element.style, which a page policy on inline style
@@ -161,6 +161,48 @@ export function composeLink(label: string, title: string, onClick: (event: Event
   return button;
 }
 
+export type FootprintState = 'in' | 'own' | 'out';
+
+const THUMB_FILL = { in: 'rgba(77,163,255,0.28)', own: 'rgba(47,211,160,0.28)', out: 'rgba(142,152,166,0.10)' };
+
+/**
+ * A small drawing of a footprint in the look of its state: solid blue in the building, solid green
+ * for a building of its own, dashed grey when left out. Holes are cut out of the shape.
+ */
+export function composeThumb(outer: Ring, holes: Ring[], state: FootprintState, width = 44, height = 34): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('width', String(width));
+  svg.setAttribute('height', String(height));
+  svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+  svg.style.flex = 'none';
+  const open = outer.slice(0, -1);
+  if (open.length < 3) return svg;
+  const lat = open.reduce((sum, p) => sum + p[1], 0) / open.length;
+  const stretch = Math.cos((lat * Math.PI) / 180);
+  const xs = open.map((p) => p[0] * stretch);
+  const ys = open.map((p) => p[1]);
+  const x0 = Math.min(...xs);
+  const y1 = Math.max(...ys);
+  const spanX = Math.max(Math.max(...xs) - x0, 1e-9);
+  const spanY = Math.max(y1 - Math.min(...ys), 1e-9);
+  const pad = 3;
+  const scale = Math.min((width - 2 * pad) / spanX, (height - 2 * pad) / spanY);
+  const offsetX = (width - spanX * scale) / 2;
+  const offsetY = (height - spanY * scale) / 2;
+  const path = (ring: Ring) =>
+    `M${ring.slice(0, -1).map((p) => `${(offsetX + (p[0] * stretch - x0) * scale).toFixed(1)},${(offsetY + (y1 - p[1]) * scale).toFixed(1)}`).join('L')}Z`;
+  const shape = document.createElementNS(SVG_NS, 'path');
+  shape.setAttribute('d', [outer, ...holes].map(path).join(''));
+  shape.setAttribute('fill-rule', 'evenodd');
+  shape.setAttribute('fill', THUMB_FILL[state]);
+  shape.setAttribute('stroke', STATE_COLORS[state]);
+  shape.setAttribute('stroke-width', state === 'out' ? '1.2' : '1.8');
+  shape.setAttribute('stroke-linejoin', 'round');
+  if (state === 'out') shape.setAttribute('stroke-dasharray', '3 2.5');
+  svg.appendChild(shape);
+  return svg;
+}
+
 /**
  * The apply buttons under the title. Each one finishes the job in one click: the current
  * choices, or the current choices with one change. Hovering a button previews it on the map
@@ -233,7 +275,10 @@ export function composeRender() {
     heading('Result');
     plan.buildings.forEach((building, index) => {
       const color = building.main ? STATE_COLORS.in : STATE_COLORS.own;
-      const box = make('div', { margin: '2px 0 6px', paddingLeft: '8px', borderLeft: `3px solid ${color}` });
+      const card = make('div', { display: 'flex', gap: '8px', alignItems: 'flex-start', margin: '4px 0 8px' });
+      const box = make('div', { flex: '1', minWidth: '0' });
+      const shape = building.existing && building.existing.action === 'tags' ? building.existing.ring : building.outline.ring;
+      card.append(composeThumb(shape, building.existing && building.existing.action === 'tags' ? [] : building.outline.holes || [], building.main ? 'in' : 'own', 52, 40), box);
       if (building.existing && building.existing.action === 'tags') {
         box.appendChild(make('div', { color: '#ddd' }, 'Building already mapped here: its shape stays, address, name and levels are added.'));
       } else {
@@ -249,7 +294,7 @@ export function composeRender() {
       if (building.flat) box.appendChild(make('div', { marginLeft: '10px', color: '#ddd' }, 'no parts'));
       const filled = Object.entries(building.outline.tags).filter(([key]) => FILL_KEYS.includes(key) || key === 'source');
       if (filled.length) box.appendChild(make('div', { marginLeft: '10px', color: '#ddd' }, filled.map(([key, value]) => `${key.replace('addr:', '')}=${value}`).join(' · ')));
-      panel.appendChild(box);
+      panel.appendChild(card);
     });
     if (plan.ignored.length) {
       panel.appendChild(make('div', { color: STATE_COLORS.out, fontSize: '12px' }, `Left out: ${plan.ignored.length} footprint${plan.ignored.length === 1 ? '' : 's'}`));
@@ -260,21 +305,11 @@ export function composeRender() {
   compose.bases.forEach((entry) => {
     const mode = compose.mode.get(entry.item.key);
     const row = make('div', { margin: '4px 0 2px', padding: '3px 4px', borderRadius: '4px', background: 'rgba(255,255,255,0.06)' });
-    // The swatch carries the state of the footprint, the same look the map overlay uses.
-    const stateColor = mode === 'in' ? STATE_COLORS.in : mode === 'apart' ? STATE_COLORS.own : STATE_COLORS.out;
-    const swatch = make('span', {
-      display: 'inline-block',
-      width: '10px',
-      height: '10px',
-      borderRadius: '2px',
-      marginRight: '6px',
-      background: mode === 'ignore' ? 'transparent' : stateColor,
-      border: `2px ${mode === 'ignore' ? 'dashed' : 'solid'} ${stateColor}`,
-      boxSizing: 'border-box',
-    });
+    // The drawing is the footprint itself in the look of its state, the same look the map overlay uses.
+    const state: FootprintState = mode === 'in' ? 'in' : mode === 'apart' ? 'own' : 'out';
     const house = houseNumberOf(entry.item);
-    const head = make('div', { display: 'flex', alignItems: 'center', gap: '4px' });
-    head.append(swatch, make('span', null, `${composeHeightLabel(entry.item)} · ${entry.item.code} · ${Math.round(entry.item.area)} m²${house ? ` · no. ${house}` : ''}`));
+    const head = make('div', { display: 'flex', alignItems: 'center', gap: '8px' });
+    head.append(composeThumb(entry.item.ring, [], state), make('span', null, `${composeHeightLabel(entry.item)} · ${entry.item.code} · ${Math.round(entry.item.area)} m²${house ? ` · no. ${house}` : ''}`));
     if (entry.promoted) {
       head.appendChild(
         composeLink('Use as part again', 'This footprint is mapped as a building of its own. Click to make it a part again.', () => {
@@ -336,6 +371,8 @@ export function composeRender() {
               : '',
       );
       css(line, { marginLeft: '16px' });
+      const partState: FootprintState = compose.split.has(part.key) ? 'own' : compose.include.has(part.key) && mode !== 'ignore' ? 'in' : 'out';
+      line.insertBefore(composeThumb(part.ring, [], partState, 36, 28), line.firstChild);
       const rest = mode === 'ignore' ? null : ringDifference(entry.item.ring, part.ring);
       const split = compose.split.has(part.key);
       const buttons = make('span', { display: 'inline-flex', gap: '4px', marginLeft: 'auto' });
