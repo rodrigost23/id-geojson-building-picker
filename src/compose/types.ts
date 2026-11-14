@@ -1,3 +1,4 @@
+import type { FieldCheck } from '../osm/nearby.js';
 import type { Candidate, OsmEntity, Point, Ring, Tags } from '../types.js';
 
 /** A cadastre address record joined to a footprint. */
@@ -8,6 +9,9 @@ export interface AddressRecord {
   postcode?: string;
   levels?: number | string;
   name?: string;
+  /** Set when the map writes the city or the state another way than the configuration does. */
+  city?: string;
+  state?: string;
 }
 
 /** Which address fields the user lets the script fill. */
@@ -83,6 +87,8 @@ export interface ExistingPlan {
 
 export interface BuildingPlan {
   address: AddressRecord | null;
+  /** How each address field compares with what is on the map near the building. */
+  addressChecks: FieldCheck[];
   main: boolean;
   /** One for the main building, then two and up for the buildings split off from parts. It picks the color. */
   number: number;
@@ -144,6 +150,8 @@ export interface ComposeState {
   existingAction: string | null;
   removeParts: boolean;
   fields: AddressFields;
+  /** Address values the user picked among the ones on the map, by field. A field with none is settled by the map. */
+  addressChoice: Map<string, string>;
   plan: Plan | null;
   focus: string | null;
   panel: HTMLElement | null;

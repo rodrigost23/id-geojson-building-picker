@@ -12,8 +12,8 @@ export function addressTags(record: AddressRecord | null, fields: AddressFields 
   if (fields.number && record.number) tags['addr:housenumber'] = record.number;
   if (fields.suburb && record.suburb) tags['addr:suburb'] = record.suburb;
   if (fields.city) {
-    tags['addr:city'] = CONFIG.city;
-    if (CONFIG.state) tags['addr:state'] = CONFIG.state;
+    tags['addr:city'] = record.city || CONFIG.city;
+    if (record.state || CONFIG.state) tags['addr:state'] = record.state || CONFIG.state;
   }
   if (fields.postcode && record.postcode) tags['addr:postcode'] = record.postcode;
   if (fields.levels && record.levels) tags['building:levels'] = String(record.levels);

@@ -6,6 +6,7 @@ import { choosePrimary, describe, heightOf, interiorShare, ownersOf, partTags, p
 import { boundsOverlap, closedRing, ringArea, ringBounds, round1 } from '../geometry/local.js';
 import { ringDifference, ringUnion, unionAll, unionShape } from '../geometry/rings.js';
 import { FILL_KEYS, addressTags } from '../osm/address-tags.js';
+import { resolveAddress } from '../osm/nearby.js';
 import { classify, partsInside } from '../osm/existing.js';
 import { outlineTags } from '../osm/tags.js';
 import type { Candidate, EditorContext, OsmEntity, Point, Ring } from '../types.js';
@@ -37,6 +38,7 @@ export function composeInit(loc: Point, candidates: Candidate[], nearby: Candida
   compose.existingAction = null;
   compose.removeParts = false;
   compose.fields = { ...CONFIG.addressFields };
+  compose.addressChoice = new Map();
   compose.focus = null;
   compose.plan = null;
   composeLayout(true);
@@ -232,7 +234,9 @@ export function composeBuilding(ctx: EditorContext, entry: PlanEntry, plan: Plan
   const outlineBase = outlineTags(chosen.props);
   delete outlineBase.height;
   if (top >= CONFIG.minHeight) outlineBase.height = String(round1(top));
-  const record = addressFor([...baseItems].sort((a, b) => b.area - a.area));
+  // The address of the cadastre, with the values that the map writes another way written the map's way.
+  const resolved = resolveAddress(ctx, addressFor([...baseItems].sort((a, b) => b.area - a.area)), outlineRing, Object.fromEntries(s.addressChoice));
+  const record = resolved.record;
   if (s.tags) Object.assign(outlineBase, addressTags(record, s.fields));
 
   const parts: any[] = [];
@@ -248,6 +252,7 @@ export function composeBuilding(ctx: EditorContext, entry: PlanEntry, plan: Plan
 
   const building: BuildingPlan = {
     address: record,
+    addressChecks: resolved.checks,
     main: entry.main,
     number: entry.main ? 1 : 2,
     flat: s.flat,

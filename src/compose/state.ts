@@ -52,6 +52,7 @@ export const compose: ComposeState = {
   existingAction: null,
   removeParts: false,
   fields: { ...CONFIG.addressFields },
+  addressChoice: new Map(),
   plan: null,
   focus: null,
   panel: null,

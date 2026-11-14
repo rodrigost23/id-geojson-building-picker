@@ -13,6 +13,7 @@ import { ringArea } from '../geometry/local.js';
 import { mapNodeOf } from '../gestures/events.js';
 import { SVG_NS } from '../gestures/preview.js';
 import { FILL_KEYS } from '../osm/address-tags.js';
+import type { AddressField, FieldCheck } from '../osm/nearby.js';
 import { heightValue } from '../osm/tags.js';
 import type { Candidate, Ring, Tags } from '../types.js';
 import type { AddressRecord, ExistingPlan, Plan } from './types.js';
@@ -67,7 +68,7 @@ function composeSignature() {
   // What each part is, and not how it got there: a part chosen for and put back as it was is no change.
   const parts = compose.bases.flatMap((entry) => entry.parts).map((part) => `${part.key}=${composePartState(part.key)}`).sort().join(',');
   return [
-    entries(compose.mode), parts,
+    entries(compose.mode), parts, entries(compose.addressChoice),
     compose.flat, compose.tags, compose.keepHoles, compose.unionBases, compose.unionHeight, entries(compose.groupOn), entries(compose.groupHeight),
     compose.existingAction, compose.removeParts, JSON.stringify(compose.fields),
   ].join('|');
@@ -808,6 +809,49 @@ function composeExisting(panel: HTMLElement, plan: Plan | null) {
   }
 }
 
+const FIELD_LABELS: Record<AddressField, string> = { street: 'Street', suburb: 'Suburb', city: 'City', state: 'State', postcode: 'Postcode' };
+
+/** The state is written with the city, so it follows the same switch. */
+const fieldOn = (field: AddressField) => Boolean(field === 'state' ? compose.fields.city : compose.fields[field]);
+
+/**
+ * What the map says about the address, the way the address field of iD does: the streets and the other values that
+ * are near the building. A value that the map spells another way is written the map's way. A value the map does not
+ * have, while it has others, is marked, with the values near the building to pick instead.
+ */
+function composeAddressChecks(section: HTMLElement, checks: FieldCheck[]) {
+  const shown = checks.filter((check) => fieldOn(check.field) && check.chosen && (check.status === 'differs' || check.source === 'user'));
+  shown.forEach((check) => {
+    const box = make('div', { display: 'flex', flexDirection: 'column', gap: '4px' });
+    const chosen = check.source === 'user';
+    box.appendChild(
+      make('div', { color: chosen ? INK.muted : INK.warn, fontSize: '12px' },
+        chosen ? `${FIELD_LABELS[check.field]}, as chosen:` : `${FIELD_LABELS[check.field]} "${check.cadastre}" is not on the map near the building. Near it:`),
+    );
+    const chips = make('div', { display: 'flex', flexWrap: 'wrap', gap: '6px' });
+    if (check.cadastre) {
+      chips.appendChild(
+        composeChip(check.cadastre, check.chosen === check.cadastre, () => {
+          compose.addressChoice.delete(check.field);
+          composeRefresh();
+        }, { value: true, title: 'As the cadastre has it' }),
+      );
+    }
+    check.options.slice(0, 4).forEach((value) =>
+      chips.appendChild(
+        composeChip(value, check.chosen === value, () => {
+          compose.addressChoice.set(check.field, value);
+          composeRefresh();
+        }, { value: true, title: 'As it is on the map near the building' }),
+      ),
+    );
+    box.appendChild(chips);
+    section.appendChild(box);
+  });
+  const spelled = checks.filter((check) => fieldOn(check.field) && check.source === 'osm').map((check) => FIELD_LABELS[check.field].toLowerCase());
+  if (spelled.length) section.appendChild(make('div', { color: INK.muted, fontSize: '12px' }, `Written as the map has it: ${spelled.join(', ')}.`));
+}
+
 /** The address line with an Edit link that opens its fields as chips. */
 function composeAddress(panel: HTMLElement, plan: Plan | null) {
   const section = composeSection(panel);
@@ -836,12 +880,13 @@ function composeAddress(panel: HTMLElement, plan: Plan | null) {
     }),
   );
   section.appendChild(line);
+  composeAddressChecks(section, withAddress.addressChecks);
   if (addressOpen) {
     const fields: [string, string, string | number | null | undefined][] = [
       ['street', 'Street', record.street],
       ['number', 'Number', record.number],
       ['suburb', 'Suburb', record.suburb],
-      ['city', 'City', `${CONFIG.city}${CONFIG.state ? `, ${CONFIG.state}` : ''}`],
+      ['city', 'City', `${record.city || CONFIG.city}${record.state || CONFIG.state ? `, ${record.state || CONFIG.state}` : ''}`],
       ['postcode', 'Postcode', record.postcode],
       ['levels', 'Floors', record.levels],
       ['name', 'Name', record.name],

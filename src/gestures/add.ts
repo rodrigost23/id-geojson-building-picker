@@ -5,7 +5,8 @@ import { toast } from '../editor/toast.js';
 import { ringDifference, ringUnion } from '../geometry/rings.js';
 import { createSnapper } from '../geometry/snapper.js';
 import { addPartsTo, newBuildingActions, replaceGeometryAction } from '../osm/actions.js';
-import { addressTags, applyTagsOnly, tagsOnlyText } from '../osm/address-tags.js';
+import { applyTagsOnly, tagsOnlyText } from '../osm/address-tags.js';
+import { addressTagsNear } from '../osm/nearby.js';
 import { addChangesetSource } from '../osm/changeset.js';
 import { classify, findExistingBuilding, hasPartsInside, insideRing, isMappedPart, partsInside } from '../osm/existing.js';
 import { heightValue, outlineTags, withSource } from '../osm/tags.js';
@@ -70,7 +71,7 @@ export function addFootprint(ctx: EditorContext, loc: Point, primary: Candidate,
   }
   const tiers = tiersOverride || overlappingParts(primary, candidates);
   const tallest = Math.max(...[primary, ...tiers].map(heightOf));
-  const fill = addressTags(addressFor([primary, ...tiers]));
+  const fill = addressTagsNear(ctx, addressFor([primary, ...tiers]), primary.ring);
   if (CONFIG.sourceTag) fill.source = CONFIG.sourceTag;
   if (plan.kind === 'container') {
     addToContainer(ctx, plan, primary, tiers, candidates);
@@ -224,7 +225,7 @@ export function tagsOnlyAt(ctx: EditorContext, loc: Point, primary: Candidate, c
     toast('No building is mapped here yet.');
     return;
   }
-  const wanted = addressTags(addressFor([primary, ...overlappingParts(primary, candidates)]));
+  const wanted = addressTagsNear(ctx, addressFor([primary, ...overlappingParts(primary, candidates)]), primary.ring);
   if (!Object.keys(wanted).length) {
     toast('The cadastre has no address for this footprint.');
     return;
