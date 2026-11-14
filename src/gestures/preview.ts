@@ -8,6 +8,33 @@ import { gate } from '../editor/state.js';
 import { distanceMeters } from '../geometry/local.js';
 import { mapNodeOf, metersPerPixel, overMap } from './events.js';
 import { classify, pendingParts } from '../osm/existing.js';
+import type { Candidate, EditorContext, Point, Ring } from '../types.js';
+
+/** The footprint under the cursor, the footprints stacked on it, and what the preview says about them. */
+export interface PreviewTarget {
+  loc: Point;
+  primary: Candidate;
+  candidates: Candidate[];
+  parts: Candidate[];
+  text?: string;
+  /** An outline drawn as the one an action replaces. */
+  replaced?: Ring | null;
+  /** An outline drawn as the one an action keeps. */
+  keep?: Ring | null;
+}
+
+interface HoverState {
+  x: number;
+  y: number;
+  inMap: boolean;
+  cache: { loc: Point; list: Candidate[] } | null;
+  target: PreviewTarget | null;
+  timer: number;
+  sequence: number;
+  frame: number;
+  svg: SVGSVGElement | null;
+  label: HTMLDivElement | null;
+}
 
 // Hover preview. While the modifier is held, the footprint under the cursor
 // and its overlapping tiers are drawn over the map, before anything is clicked.
@@ -16,7 +43,7 @@ export const PREVIEW_COLORS = ['#ff9f0a', '#bf5af2', '#ff375f', '#30d158', '#64d
 
 export const SVG_NS = 'http://www.w3.org/2000/svg';
 
-export const hover = {
+export const hover: HoverState = {
   x: 0,
   y: 0,
   inMap: false,
@@ -70,13 +97,13 @@ export function hidePreview() {
   hover.target = null;
   cancelAnimationFrame(hover.frame);
   hover.frame = 0;
-  if (!hover.svg) return;
+  if (!hover.svg || !hover.label) return;
   hover.svg.style.display = 'none';
   hover.label.style.display = 'none';
   document.documentElement.classList.remove('building-picker-armed');
 }
 
-export function previewAction(ctx, target) {
+export function previewAction(ctx: EditorContext, target: PreviewTarget) {
   const { primary, candidates, loc } = target;
   const plan = classify(ctx, loc, primary, false);
   if (plan.kind === 'conflict') return 'Existing building differs in size: nothing will change';
@@ -90,14 +117,16 @@ export function drawPreview() {
   hover.frame = 0;
   const ctx = getContext();
   const target = hover.target;
-  if (!ctx || !target || !hover.svg) return;
-  const rect = mapNodeOf(ctx).getBoundingClientRect();
+  const mapNode = ctx && mapNodeOf(ctx);
+  if (!ctx || !target || !hover.svg || !hover.label || !mapNode) return;
+  const svg = hover.svg;
+  const rect = mapNode.getBoundingClientRect();
   // The overlay covers exactly the map, so shapes never spill over the side panel.
   hover.svg.style.left = `${rect.left}px`;
   hover.svg.style.top = `${rect.top}px`;
   hover.svg.style.width = `${rect.width}px`;
   hover.svg.style.height = `${rect.height}px`;
-  const toPoints = (ring) =>
+  const toPoints = (ring: Ring) =>
     ring
       .map((p) => {
         const [x, y] = ctx.project(p);
@@ -106,7 +135,7 @@ export function drawPreview() {
       .join(' ');
   while (hover.svg.firstChild) hover.svg.removeChild(hover.svg.firstChild);
   const shapes = [
-    ...target.parts.map((part, i) => ({ part, color: PREVIEW_COLORS[i % PREVIEW_COLORS.length], width: 2, fill: 0.18 })),
+    ...target.parts.map((part: Candidate, i: number) => ({ part, color: PREVIEW_COLORS[i % PREVIEW_COLORS.length], width: 2, fill: 0.18 })),
     { part: target.primary, color: '#0a84ff', width: 3, fill: 0.28 },
   ];
   [
@@ -121,7 +150,7 @@ export function drawPreview() {
     outline.setAttribute('stroke', color);
     outline.setAttribute('stroke-width', '3');
     outline.setAttribute('stroke-dasharray', '7 5');
-    hover.svg.appendChild(outline);
+    svg.appendChild(outline);
   });
   shapes.forEach(({ part, color, width, fill }) => {
     const polygon = document.createElementNS(SVG_NS, 'polygon');
@@ -131,7 +160,7 @@ export function drawPreview() {
     polygon.setAttribute('stroke', color);
     polygon.setAttribute('stroke-width', String(width));
     polygon.setAttribute('stroke-linejoin', 'round');
-    hover.svg.appendChild(polygon);
+    svg.appendChild(polygon);
   });
   hover.svg.style.display = 'block';
   // Hovering a menu entry only outlines the footprints: the menu has its own popover.
@@ -152,7 +181,9 @@ export async function refreshPreview() {
   const ctx = getContext();
   if (!ctx || !hover.inMap || gate.busy) return;
   const sequence = ++hover.sequence;
-  const rect = mapNodeOf(ctx).getBoundingClientRect();
+  const mapNode = mapNodeOf(ctx);
+  if (!mapNode) return;
+  const rect = mapNode.getBoundingClientRect();
   const x = hover.x - rect.left;
   const y = hover.y - rect.top;
   const loc = ctx.projection.invert([x, y]);
@@ -177,7 +208,7 @@ export async function refreshPreview() {
     }
     const primary = choosePrimary(nearby, candidates);
     const parts = overlappingParts(primary, candidates);
-    const target = { loc, primary, candidates, parts };
+    const target: PreviewTarget = { loc, primary, candidates, parts };
     const record = addressFor([primary, ...parts]);
     const where = record ? [record.street, record.number].filter(Boolean).join(', ') : '';
     const floors = record && record.levels ? `${record.levels} floor${record.levels === 1 ? '' : 's'}` : '';
@@ -193,7 +224,7 @@ export async function refreshPreview() {
 export function hidePreviewShapes() {
   cancelAnimationFrame(hover.frame);
   hover.frame = 0;
-  if (!hover.svg) return;
+  if (!hover.svg || !hover.label) return;
   hover.svg.style.display = 'none';
   hover.label.style.display = 'none';
   document.documentElement.classList.remove('building-picker-armed');
@@ -204,7 +235,7 @@ export function schedulePreview() {
   hover.timer = setTimeout(refreshPreview, 90);
 }
 
-export function updateHover(event) {
+export function updateHover(event: MouseEvent) {
   const ctx = getContext();
   if (!ctx) return;
   hover.x = event.clientX;
@@ -218,7 +249,7 @@ export function updateHover(event) {
   }
 }
 
-export function onKey(event) {
+export function onKey(event: KeyboardEvent) {
   const modifier = CONFIG.modifierKey.replace('Key', '');
   const isModifier = event.key && event.key.toLowerCase() === modifier;
   if (!isModifier) return;

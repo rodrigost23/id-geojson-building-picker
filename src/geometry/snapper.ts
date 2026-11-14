@@ -1,14 +1,12 @@
 import { CONFIG } from '../config.js';
 import { distanceMeters, openRing, segmentMeters } from './local.js';
+import type { Candidate, EditorContext, OsmGraph, Point, Ring, Snapper } from '../types.js';
 
 /**
  * Resolves new vertices against nodes and edges of buildings already in the edit,
  * so coincident vertices become one node and touching buildings stay connected.
- * @param {any} ctx
- * @param {number[][][]} rings
- * @param {{ exclude?: string[], include?: string[] }} [options]
  */
-export function createSnapper(ctx, rings, options) {
+export function createSnapper(ctx: EditorContext, rings: Ring[], options?: { exclude?: string[]; include?: string[] }): Snapper {
   const iD = (ctx && ctx.lib) || window.iD;
   const opts = options || {};
   const skip = new Set(opts.exclude || []);
@@ -31,11 +29,11 @@ export function createSnapper(ctx, rings, options) {
   });
 
   const nodes = new Map();
-  const segments = [];
+  const segments: any[] = [];
   found.forEach((way) => {
     if (skip.has(way.id) || !way.tags || !(way.tags.building || way.tags['building:part'])) return;
     const ids = way.nodes || [];
-    ids.forEach((id) => {
+    ids.forEach((id: string) => {
       const node = graph.hasEntity(id);
       if (node) nodes.set(id, node.loc);
     });
@@ -46,10 +44,10 @@ export function createSnapper(ctx, rings, options) {
     }
   });
 
-  const created = [];
-  const inserts = [];
+  const created: any[] = [];
+  const inserts: any[] = [];
 
-  function resolve(loc) {
+  function resolve(loc: Point) {
     for (const [id, at] of nodes) {
       if (distanceMeters(at, loc) < CONFIG.snapMeters) return id;
     }
@@ -67,9 +65,9 @@ export function createSnapper(ctx, rings, options) {
     return node.id;
   }
 
-  function insertAction(item) {
-    return function (g) {
-      item.wayIds.forEach((wayId) => {
+  function insertAction(item: { id: string; loc: Point; wayIds: string[] }) {
+    return function (g: OsmGraph) {
+      item.wayIds.forEach((wayId: string) => {
         const way = g.hasEntity(wayId);
         if (!way || way.nodes.includes(item.id)) return;
         let best = -1;
@@ -101,8 +99,8 @@ export function createSnapper(ctx, rings, options) {
 }
 
 /** Node ids for a ring, without repeats, or null when fewer than three remain. */
-export function ringNodeIds(snapper, ring) {
-  const ids = [];
+export function ringNodeIds(snapper: Snapper, ring: Ring): string[] | null {
+  const ids: any[] = [];
   openRing(ring).forEach((loc) => {
     const id = snapper.resolve(loc);
     if (ids[ids.length - 1] !== id) ids.push(id);

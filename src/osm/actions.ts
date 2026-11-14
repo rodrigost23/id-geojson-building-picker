@@ -4,14 +4,12 @@ import { distanceMeters, openRing } from '../geometry/local.js';
 import { createSnapper, ringNodeIds } from '../geometry/snapper.js';
 import { fillMissing } from './address-tags.js';
 import { heightValue } from './tags.js';
+import type { Candidate, EditorContext, OsmEntity, OsmGraph, ReplaceSource, Shape, Snapper, Tags } from '../types.js';
 
 /**
- * @param {any} ctx
- * @param {any} candidate
- * @param {Record<string, string>} tags
- * @param {any} [shared] A snapper shared by several ways. The caller then adds its node and insert actions.
+ * @param [shared] A snapper shared by several ways. The caller then adds its node and insert actions.
  */
-export function newBuildingActions(ctx, candidate, tags, shared) {
+export function newBuildingActions(ctx: EditorContext, candidate: Shape, tags: Tags, shared?: Snapper) {
   const iD = (ctx && ctx.lib) || window.iD;
   const snapper = shared || createSnapper(ctx, [candidate.ring]);
   const ids = ringNodeIds(snapper, candidate.ring);
@@ -28,22 +26,16 @@ export function newBuildingActions(ctx, candidate, tags, shared) {
 /**
  * Replaces the outline of an existing way while keeping its id, tags and nodes
  * that already match the new outline, so shared vertices stay connected.
- * @param {any} ctx
- * @param {any} existing
- * @param {any} candidate
- * @param {boolean} [skipHeight]
- * @param {any} [shared]
- * @returns {Function | null}
  */
-export function replaceGeometryAction(ctx, existing, candidate, skipHeight, shared, ignore = []) {
+export function replaceGeometryAction(ctx: EditorContext, existing: OsmEntity, candidate: ReplaceSource, skipHeight?: boolean, shared?: Snapper | null, ignore: string[] = []) {
   const open = openRing(candidate.ring);
   if (open.length < 3) return null;
 
   const graph = ctx.graph();
   const snapper = shared || createSnapper(ctx, [candidate.ring], { exclude: [existing.id, ...ignore] });
-  const oldNodes = [];
+  const oldNodes: any[] = [];
   const seen = new Set();
-  graph.childNodes(existing).forEach((node) => {
+  graph.childNodes(existing).forEach((node: OsmEntity) => {
     if (!seen.has(node.id)) {
       seen.add(node.id);
       oldNodes.push(node);
@@ -52,7 +44,7 @@ export function replaceGeometryAction(ctx, existing, candidate, skipHeight, shar
 
   const reused = new Set();
   const moves = new Map();
-  const nodeIds = [];
+  const nodeIds: any[] = [];
   open.forEach((loc) => {
     const match = oldNodes.find(
       (node) => !reused.has(node.id) && distanceMeters(node.loc, loc) < CONFIG.reuseNodeMeters,
@@ -72,7 +64,7 @@ export function replaceGeometryAction(ctx, existing, candidate, skipHeight, shar
 
   const height = heightValue(candidate.props);
 
-  return function (g) {
+  return function (g: OsmGraph) {
     if (!shared) snapper.nodeActions().forEach((action) => (g = action(g)));
     moves.forEach((loc, id) => {
       const node = g.hasEntity(id);
@@ -100,8 +92,8 @@ export function replaceGeometryAction(ctx, existing, candidate, skipHeight, shar
   };
 }
 
-export function raiseOutlineHeight(wayId, top) {
-  return function (g) {
+export function raiseOutlineHeight(wayId: string, top: number) {
+  return function (g: OsmGraph) {
     const way = g.hasEntity(wayId);
     if (!way) return g;
     const current = Number(way.tags.height);
@@ -115,12 +107,12 @@ export function raiseOutlineHeight(wayId, top) {
  * Adds footprints as building:part ways of an outline already in the edit, in one
  * action. Vertices are snapped to nodes and edges that exist, so nothing is duplicated.
  */
-export function addPartsTo(ctx, outlineId, items, tagsFor, groundTags, top) {
+export function addPartsTo(ctx: EditorContext, outlineId: string, items: Candidate[], tagsFor: (item: Candidate) => Tags, groundTags: Tags | null, top: number) {
   const iD = (ctx && ctx.lib) || window.iD;
   const outline = ctx.graph().entity(outlineId);
   const rings = items.length
     ? items.map((item) => item.ring)
-    : [ctx.graph().childNodes(outline).map((node) => node.loc)];
+    : [ctx.graph().childNodes(outline).map((node: OsmEntity) => node.loc)];
   const snapper = createSnapper(ctx, rings, { include: [outlineId] });
   const wayActions = [];
   const described = [];
@@ -140,7 +132,7 @@ export function addPartsTo(ctx, outlineId, items, tagsFor, groundTags, top) {
   const actions = [...snapper.nodeActions(), ...wayActions, ...snapper.insertActions()];
   if (ground) {
     // Nodes inserted into the outline by edge snapping must be on the ground part too.
-    actions.push((g) => {
+    actions.push((g: OsmGraph) => {
       const current = g.hasEntity(outlineId);
       const part = g.hasEntity(ground.id);
       return current && part ? g.replace(part.update({ nodes: current.nodes.slice() })) : g;

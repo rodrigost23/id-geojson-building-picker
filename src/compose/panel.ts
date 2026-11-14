@@ -11,6 +11,8 @@ import { mapNodeOf } from '../gestures/events.js';
 import { PREVIEW_COLORS, SVG_NS } from '../gestures/preview.js';
 import { FILL_KEYS } from '../osm/address-tags.js';
 import { heightValue } from '../osm/tags.js';
+import type { Candidate } from '../types.js';
+import type { AddressRecord, ExistingPlan } from './types.js';
 
 // Panel. Every style goes through element.style, which a page policy on inline style
 // elements does not block.
@@ -29,12 +31,12 @@ export const PANEL_STYLE = {
   boxShadow: '0 4px 18px rgba(0,0,0,0.45)',
 };
 
-export function css(node, declarations) {
+export function css<T extends HTMLElement | SVGElement>(node: T, declarations: Record<string, string>): T {
   Object.assign(node.style, declarations);
   return node;
 }
 
-export function make(tag, declarations, text) {
+export function make<K extends keyof HTMLElementTagNameMap>(tag: K, declarations?: Record<string, string> | null, text?: string): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag);
   if (declarations) css(node, declarations);
   if (text !== undefined) node.textContent = text;
@@ -57,7 +59,9 @@ export function composePlace() {
   const ctx = getContext();
   if (!ctx || !compose.panel) return;
   const wrapper = document.querySelector('.main-map');
-  const rect = (wrapper || mapNodeOf(ctx)).getBoundingClientRect();
+  const surface = wrapper || mapNodeOf(ctx);
+  if (!surface) return;
+  const rect = surface.getBoundingClientRect();
   const top = Math.max(rect.top, 0) + 10;
   const width = Math.max(Math.min(340, rect.width - 20), 220);
   const clickX = compose.click ? compose.click.x : rect.left;
@@ -90,6 +94,7 @@ export function composeRefresh() {
 
 export function composeSelfCheck() {
   const panel = compose.panel;
+  if (!panel) return;
   const computed = window.getComputedStyle(panel);
   const box = panel.getBoundingClientRect();
   const sized = box.width > 0 && box.height > 0;
@@ -99,12 +104,12 @@ export function composeSelfCheck() {
   }
 }
 
-export function composeHeightLabel(item) {
+export function composeHeightLabel(item: Candidate) {
   const height = heightValue(item.props);
   return height ? `${height} m` : 'n/a';
 }
 
-export function composeChips(options, value, onPick, disabled) {
+export function composeChips(options: number[], value: number | null | undefined, onPick: (option: number) => void, disabled?: boolean) {
   const row = make('span', { display: 'inline-flex', gap: '4px', flexWrap: 'wrap', marginLeft: '6px' });
   options.forEach((option) => {
     const chip = make('button', {
@@ -124,7 +129,7 @@ export function composeChips(options, value, onPick, disabled) {
   return row;
 }
 
-export function composeCheckbox(label, checked, onChange, disabled, hint) {
+export function composeCheckbox(label: string, checked: boolean, onChange: (checked: boolean) => void, disabled?: boolean, hint?: string) {
   const row = make('label', { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '6px', padding: '2px 0', cursor: disabled ? 'default' : 'pointer', opacity: disabled ? '0.5' : '1' });
   const box = document.createElement('input');
   box.type = 'checkbox';
@@ -136,7 +141,7 @@ export function composeCheckbox(label, checked, onChange, disabled, hint) {
   return row;
 }
 
-export function composeLink(label, title, onClick, state = {}) {
+export function composeLink(label: string, title: string, onClick: (event: Event) => void, state: { active?: boolean; disabled?: boolean } = {}) {
   const button = make('button', {
     padding: '0 6px',
     border: '1px solid #666',
@@ -165,7 +170,7 @@ export function composeRender() {
   panel.style.display = 'block';
   panel.textContent = '';
   const plan = compose.plan;
-  const heading = (text) => panel.appendChild(make('div', { fontWeight: 'bold', margin: '10px 0 3px', color: '#9ec9ff' }, text));
+  const heading = (text: string) => panel.appendChild(make('div', { fontWeight: 'bold', margin: '10px 0 3px', color: '#9ec9ff' }, text));
   const titleRow = make('div', { display: 'flex', justifyContent: 'space-between', alignItems: 'center' });
   titleRow.append(make('span', { fontWeight: 'bold' }, `Building picker ${VERSION}`), make('span', { color: '#aaa', fontSize: '12px' }, 'Enter applies, Esc cancels'));
   panel.appendChild(titleRow);
@@ -236,7 +241,7 @@ export function composeRender() {
           rest || split
             ? 'Map this footprint as a building of its own, and the rest of the base as another building next to it.'
             : 'Only a part against the edge of its base can be split off.',
-          (event) => {
+          (event: Event) => {
             event.preventDefault();
             if (split) compose.split.delete(part.key);
             else compose.split.add(part.key);
@@ -247,7 +252,7 @@ export function composeRender() {
         composeLink(
           'Use as building',
           'Map this footprint as the building, for when the footprint it stands on is only the lot or yard.',
-          (event) => {
+          (event: Event) => {
             event.preventDefault();
             compose.split.delete(part.key);
             composeTogglePromoted(part.key);
@@ -352,12 +357,13 @@ export function composeRender() {
   const main = plan && plan.buildings.find((building) => building.main && building.existing);
   if (main) {
     heading('Building already here');
+    const existing = main.existing as ExistingPlan;
     main.options.forEach((option) => {
       const row = make('label', { display: 'flex', alignItems: 'center', gap: '6px', padding: '2px 0', opacity: option.enabled ? '1' : '0.5' });
       const radio = document.createElement('input');
       radio.type = 'radio';
       radio.name = 'building-picker-existing';
-      radio.checked = main.existing.action === option.value;
+      radio.checked = existing.action === option.value;
       radio.disabled = !option.enabled;
       radio.addEventListener('change', () => {
         compose.existingAction = option.value;
@@ -367,10 +373,10 @@ export function composeRender() {
       if (!option.enabled && option.reason) row.appendChild(make('span', { color: '#ffb340', fontSize: '12px' }, option.reason));
       panel.appendChild(row);
     });
-    if (main.existing.action === 'update' && main.existing.olds.length) {
+    if (existing.action === 'update' && existing.olds.length) {
       panel.appendChild(
         css(
-          composeCheckbox(`Remove its ${main.existing.olds.length} old part${main.existing.olds.length === 1 ? '' : 's'}`, main.existing.removeParts, (checked) => {
+          composeCheckbox(`Remove its ${existing.olds.length} old part${existing.olds.length === 1 ? '' : 's'}`, existing.removeParts, (checked) => {
             compose.removeParts = checked;
             composeRefresh();
           }, compose.flat, compose.flat ? 'always, without parts' : ''),
@@ -385,8 +391,8 @@ export function composeRender() {
   if (!withAddress) {
     panel.appendChild(make('div', { color: '#aaa', fontSize: '12px' }, 'The cadastre has no address for these footprints.'));
   } else {
-    const record = withAddress.address;
-    const labels = [
+    const record = withAddress.address as AddressRecord;
+    const labels: [string, string, string | number | null | undefined][] = [
       ['street', 'Street', record.street],
       ['number', 'Number', record.number],
       ['suburb', 'Suburb', record.suburb],

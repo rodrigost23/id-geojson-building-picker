@@ -1,4 +1,6 @@
 import { CONFIG } from '../config.js';
+import type { Candidate } from '../types.js';
+import type { AddressRecord } from '../compose/types.js';
 
 // Address data. The footprint service holds a cadastre code (CLNP: six digits for the
 // street, five for the door). Two cadastre layers turn it into street, number, suburb,
@@ -8,43 +10,42 @@ export const addressCache = new Map();
 
 export const streetCache = new Map();
 
-/** @returns {string | null} */
-export function clnpOf(item) {
+export function clnpOf(item: Candidate) {
   const code = String((item.props && item.props.CLNP) || '').trim();
   return /^\d{11}$/.test(code) ? code : null;
 }
 
-export function sqlList(values) {
+export function sqlList(values: (string | number)[]) {
   return values.map((value) => (typeof value === 'number' ? String(value) : `'${String(value).replace(/'/g, "''")}'`)).join(',');
 }
 
-export async function queryRows(url, where, fields) {
+export async function queryRows(url: string, where: string, fields: string): Promise<Record<string, any>[]> {
   const params = new URLSearchParams({ where, outFields: fields, returnGeometry: 'false', f: 'json' });
   const response = await fetch(`${url}?${params.toString()}`);
   if (!response.ok) throw new Error(`Service answered ${response.status}`);
   const data = await response.json();
-  return (Array.isArray(data.features) ? data.features : []).map((feature) => feature.attributes || {});
+  return (Array.isArray(data.features) ? data.features : []).map((feature: any) => feature.attributes || {});
 }
 
-export function cleanText(value) {
+export function cleanText(value: unknown): string | null {
   const text = String(value == null ? '' : value).replace(/\s+/g, ' ').trim();
   return text || null;
 }
 
-export function formatPostcode(value) {
+export function formatPostcode(value: unknown): string | null {
   const digits = String(value == null ? '' : value).replace(/\D/g, '');
   return digits.length === 8 ? `${digits.slice(0, 5)}-${digits.slice(5)}` : null;
 }
 
 /** The door row that describes the building itself: no complement, with a floor count. */
-export function pickDoor(rows) {
-  const score = (row) => (cleanText(row.compl_np) ? 0 : 2) + (Number(row.num_pavimentos) > 0 ? 1 : 0);
+export function pickDoor(rows: Record<string, any>[]) {
+  const score = (row: Record<string, any>) => (cleanText(row.compl_np) ? 0 : 2) + (Number(row.num_pavimentos) > 0 ? 1 : 0);
   return rows.slice().sort((a, b) => score(b) - score(a))[0];
 }
 
-/** @param {any[]} items footprints of the service */
-export async function fetchAddresses(items) {
-  const wanted = [...new Set(items.map(clnpOf).filter(Boolean))].filter((code) => !addressCache.has(code)).slice(0, 80);
+/** @param items footprints of the service */
+export async function fetchAddresses(items: Candidate[]) {
+  const wanted = [...new Set(items.map(clnpOf).filter((code): code is string => code !== null))].filter((code) => !addressCache.has(code)).slice(0, 80);
   if (!wanted.length) return;
   try {
     const doors = await queryRows(
@@ -82,14 +83,13 @@ export async function fetchAddresses(items) {
   }
 }
 
-/** @returns {any | null} */
-export function addressOf(item) {
+export function addressOf(item: Candidate): AddressRecord | null {
   const code = clnpOf(item);
   return (code && addressCache.get(code)) || null;
 }
 
 /** The record of the first footprint in the list that has one. */
-export function addressFor(items) {
+export function addressFor(items: Candidate[]): AddressRecord | null {
   for (const item of items) {
     const record = addressOf(item);
     if (record) return record;

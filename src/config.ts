@@ -1,10 +1,16 @@
+import type { AddressFields } from './compose/types.js';
+import type { Tags } from './types.js';
+
 export const VERSION = '0.13.2';
+
+/** The modifier keys a mouse event reports. */
+export type ModifierKey = 'altKey' | 'ctrlKey' | 'shiftKey' | 'metaKey';
 
 export const CONFIG = {
   /** Modifier that must be held while clicking: altKey, ctrlKey, shiftKey or metaKey. */
-  modifierKey: 'altKey',
+  modifierKey: 'altKey' as ModifierKey,
   /** Extra modifier that always creates a new building instead of updating an existing one. */
-  forceNewKey: 'ctrlKey',
+  forceNewKey: 'ctrlKey' as ModifierKey,
   /** Feature service layer queried on click. */
   serviceUrl:
     'https://services5.arcgis.com/mgrvZxGU0bSJbVld/arcgis/rest/services/Quadras_Lotes_Edificacoes/FeatureServer/0/query',
@@ -17,7 +23,7 @@ export const CONFIG = {
   /** Heights at or below this value are ignored. */
   minHeight: 2,
   /** Tags used when the feature type has no entry in typeTags. */
-  baseTags: { building: 'yes' },
+  baseTags: { building: 'yes' } as Tags,
   /** OSM tags per feature type code, used when a new building is created. */
   typeTags: {
     A101: { building: 'yes' },
@@ -29,7 +35,7 @@ export const CONFIG = {
     A122: { 'building:part': 'yes' },
     A104: { 'building:part': 'yes' },
     A105: { 'building:part': 'yes' },
-  },
+  } as Record<string, Tags>,
   /** Feature types that are building bodies. Every other type is a part standing on a body. */
   baseCodes: ['A101', 'A102', 'A113', 'A121'],
   /** Feature types never brought in as parts. A ventilation shaft is a void, not a body. */
@@ -37,7 +43,7 @@ export const CONFIG = {
   /** Feature types left out of a building unless the user includes them. */
   optionalCodes: ['A111', 'A114', 'A115', 'A116', 'A117', 'A120', 'H805'],
   /** Value of building:part per feature type, when it is not yes. */
-  partKinds: { A119: 'roof', A120: 'roof' },
+  partKinds: { A119: 'roof', A120: 'roof' } as Record<string, string>,
   /** Roof pieces of two bases whose heights differ by at most this many meters are merged by default. */
   minHoleArea: 3,
   unionDefaultSpread: 1,
@@ -50,7 +56,7 @@ export const CONFIG = {
   city: 'Rio de Janeiro',
   state: 'RJ',
   /** Tags filled from the cadastre by default. A tag the building already has is never overwritten. */
-  addressFields: { street: true, number: true, suburb: true, city: true, postcode: true, levels: true, name: true },
+  addressFields: { street: true, number: true, suburb: true, city: true, postcode: true, levels: true, name: true } as AddressFields,
   /** Credited in the source tag of every object the script touches and in the changeset source. Empty to turn off. */
   sourceTag: 'IPP',
   /** Group names in the cadastre that are internal notes and not the name of a building. */
@@ -63,7 +69,7 @@ export const CONFIG = {
    * whose area is at most 1 / ratio of its own, and there are at least this
    * many such footprints that do not sit inside one another.
    */
-  baseDetection: [10, 2, 2],
+  baseDetection: [10, 2, 2] as [number, number, number],
   // With a single taller body, the low footprint must be at least this many times
   // larger than that body to count as a base.
   singleBodyAreaRatio: 3,
@@ -74,7 +80,7 @@ export const CONFIG = {
   // How the building outline height is handled when building parts exist.
   // max: the outline height is raised to the tallest part, as the OSM wiki requires.
   // leave: the outline gets no height from this script and parts carry the heights.
-  outlineHeight: 'max',
+  outlineHeight: 'max' as 'max' | 'leave',
   /** Search radius around the cursor, in screen pixels. */
   searchRadiusPx: 12,
   /** Upper limit for the search radius, in meters. */
@@ -88,7 +94,7 @@ export const CONFIG = {
   /** A new vertex closer than this to an existing building edge is inserted into that edge. */
   snapEdgeMeters: 0.15,
   /** Minimum and maximum footprint area relative to the existing building that may replace it. */
-  replaceAreaRatio: [0.2, 5],
+  replaceAreaRatio: [0.2, 5] as [number, number],
   /** Coordinate decimals kept for created nodes. */
   precision: 7,
   /** Milliseconds the context lookup keeps retrying before reporting a problem. */

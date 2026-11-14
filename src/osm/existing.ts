@@ -1,15 +1,13 @@
 import { interiorShare, overlappingParts, representativePoints, shareInside } from '../data/candidates.js';
 import { ringArea, ringBounds, ringContains } from '../geometry/local.js';
+import type { Candidate, Classification, EditorContext, FoundBuilding, OsmEntity, Point, Ring, Shape, Tags } from '../types.js';
 
 /**
- * @param {any} ctx
- * @param {number[] | number[][]} target One point, or a list of points tried in order.
- * @param {(tags: Record<string, string>) => boolean} predicate
- * @returns {{ way: any, ring: number[][] } | null}
+ * @param target One point, or a list of points tried in order.
  */
-export function findExistingWay(ctx, target, predicate, ringTest) {
+export function findExistingWay(ctx: EditorContext, target: Point | Point[], predicate: (tags: Tags) => boolean, ringTest?: (ring: Ring) => boolean): FoundBuilding | null {
   const iD = (ctx && ctx.lib) || window.iD;
-  const points = typeof target[0] === 'number' ? [target] : target;
+  const points: Point[] = typeof target[0] === 'number' ? [target as Point] : (target as Point[]);
   const graph = ctx.graph();
   const pad = 0.000001;
   for (const point of points) {
@@ -23,7 +21,7 @@ export function findExistingWay(ctx, target, predicate, ringTest) {
       .filter((e) => e.type === 'way' && e.tags && e.isClosed() && predicate(e.tags));
     for (const way of ways) {
       try {
-        const ring = graph.childNodes(way).map((n) => n.loc);
+        const ring = graph.childNodes(way).map((n: OsmEntity) => n.loc);
         if (ring.length >= 4 && ringContains(ring, point) && (!ringTest || ringTest(ring))) {
           return { way, ring };
         }
@@ -36,9 +34,9 @@ export function findExistingWay(ctx, target, predicate, ringTest) {
 }
 
 /** A building mapped as a multipolygon relation with one outer way, found by a point inside its outer ring. */
-export function findExistingRelation(ctx, target) {
+export function findExistingRelation(ctx: EditorContext, target: Point | Point[]): FoundBuilding | null {
   const iD = (ctx && ctx.lib) || window.iD;
-  const points = typeof target[0] === 'number' ? [target] : target;
+  const points: Point[] = typeof target[0] === 'number' ? [target as Point] : (target as Point[]);
   const graph = ctx.graph();
   const pad = 0.000001;
   for (const point of points) {
@@ -48,12 +46,12 @@ export function findExistingRelation(ctx, target) {
       .intersects(extent)
       .filter((e) => e.type === 'relation' && e.tags && e.tags.type === 'multipolygon' && e.tags.building && e.tags.building !== 'no');
     for (const relation of relations) {
-      const outers = (relation.members || []).filter((m) => m.type === 'way' && m.role === 'outer');
+      const outers = (relation.members || []).filter((m: { type: string; role: string }) => m.type === 'way' && m.role === 'outer');
       if (outers.length !== 1) continue;
       const way = graph.hasEntity(outers[0].id);
       if (!way || !way.isClosed()) continue;
       try {
-        const ring = graph.childNodes(way).map((n) => n.loc);
+        const ring = graph.childNodes(way).map((n: OsmEntity) => n.loc);
         if (ring.length >= 4 && ringContains(ring, point)) return { way, ring, relation };
       } catch (err) {
         console.warn('[building-picker] skipped relation with missing nodes', relation.id);
@@ -63,32 +61,28 @@ export function findExistingRelation(ctx, target) {
   return null;
 }
 
-export function findExistingBuilding(ctx, target) {
+export function findExistingBuilding(ctx: EditorContext, target: Point | Point[]) {
   return findExistingWay(ctx, target, (tags) => Boolean(tags.building) && tags.building !== 'no');
 }
 
 /**
  * Overlapping footprints that are not yet mapped as a building part in the edit.
- * @param {any} ctx
- * @param {any} primary
- * @param {any[]} candidates
- * @returns {any[]}
  */
-export function pendingParts(ctx, primary, candidates) {
+export function pendingParts(ctx: EditorContext, primary: Candidate, candidates: Candidate[]) {
   return overlappingParts(primary, candidates).filter((part) => !isMappedPart(ctx, part));
 }
 
 /** The building parts mapped inside an existing building outline. */
-export function partsInside(ctx, outline) {
+export function partsInside(ctx: EditorContext, outline: OsmEntity) {
   const graph = ctx.graph();
   const iD = (ctx && ctx.lib) || window.iD;
-  const ring = graph.childNodes(outline).map((node) => node.loc);
+  const ring = graph.childNodes(outline).map((node: OsmEntity) => node.loc);
   const bounds = ringBounds(ring);
   const extent = new iD.geoExtent([bounds[0], bounds[1]], [bounds[2], bounds[3]]);
   return ctx.history().intersects(extent).filter((entity) => {
     if (entity.type !== 'way' || entity.id === outline.id || !entity.tags || !entity.tags['building:part']) return false;
     try {
-      const partRing = graph.childNodes(entity).map((node) => node.loc);
+      const partRing = graph.childNodes(entity).map((node: OsmEntity) => node.loc);
       return partRing.length >= 4 && insideRing({ ring: partRing }, ring);
     } catch (error) {
       return false;
@@ -96,7 +90,7 @@ export function partsInside(ctx, outline) {
   });
 }
 
-export function isMappedPart(ctx, candidate) {
+export function isMappedPart(ctx: EditorContext, candidate: Candidate) {
   return Boolean(
     findExistingWay(
       ctx,
@@ -110,7 +104,7 @@ export function isMappedPart(ctx, candidate) {
   );
 }
 
-export function insideRing(candidate, ring) {
+export function insideRing(candidate: Shape, ring: Ring) {
   const outer = { ring };
   return shareInside(candidate, outer) >= 0.8 || interiorShare(candidate, outer) >= 0.5;
 }
@@ -120,7 +114,7 @@ export function insideRing(candidate, ring) {
  * update: an existing outline has the same shape. container: the footprint lies
  * inside a bigger building and becomes a part of it. create: a new building.
  */
-export function classify(ctx, loc, primary, forceNew, withRelations = false) {
+export function classify(ctx: EditorContext, loc: Point, primary: Candidate, forceNew: boolean, withRelations = false): Classification {
   if (forceNew) return { kind: 'create' };
   const points = representativePoints(primary, loc);
   const found = findExistingBuilding(ctx, points) || (withRelations ? findExistingRelation(ctx, points) : null);
@@ -129,7 +123,7 @@ export function classify(ctx, loc, primary, forceNew, withRelations = false) {
   return found.relation && result.outline ? { ...result, relation: found.relation } : result;
 }
 
-export function classifyFound(primary, found) {
+export function classifyFound(primary: Candidate, found: FoundBuilding): Classification {
   // A building that only touches the footprint at a corner is another building.
   const existing = { ring: found.ring };
   if (!insideRing(primary, found.ring) && !insideRing(existing, primary.ring)) return { kind: 'create' };
@@ -143,7 +137,7 @@ export function classifyFound(primary, found) {
   return { kind: 'conflict', outline: found.way };
 }
 
-export function hasPartsInside(ctx, outline, ring) {
+export function hasPartsInside(ctx: EditorContext, outline: OsmEntity, ring: Ring) {
   const iD = (ctx && ctx.lib) || window.iD;
   const graph = ctx.graph();
   const bounds = ringBounds(ring);
@@ -151,7 +145,7 @@ export function hasPartsInside(ctx, outline, ring) {
   return ctx.history().intersects(extent).some((entity) => {
     if (entity.type !== 'way' || !entity.tags || !entity.tags['building:part']) return false;
     try {
-      const partRing = graph.childNodes(entity).map((node) => node.loc);
+      const partRing = graph.childNodes(entity).map((node: OsmEntity) => node.loc);
       // Only a part that covers most of the outline counts as its ground part;
       // small towers already mapped inside it do not.
       return (

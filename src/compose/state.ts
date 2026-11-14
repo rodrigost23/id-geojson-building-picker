@@ -1,11 +1,13 @@
 import { CONFIG } from '../config.js';
+import type { Candidate, Ring } from '../types.js';
+import type { ComposeState } from './types.js';
 import { closedRing, ringArea, ringBounds } from '../geometry/local.js';
 
 // Compose panel. Alt+right click opens it: the footprints grouped by base, what to merge,
 // what to leave out, and what happens to a building already mapped there. The plan is
 // computed from data only. The map overlay, the summary and the edit all read that plan.
 
-export const compose = {
+export const compose: ComposeState = {
   open: false,
   loc: null,
   click: null,
@@ -34,7 +36,7 @@ export const compose = {
 };
 
 /** A footprint that exists only in the plan, such as a merged body or a merged roof piece. */
-export function virtualItem(key, ring, height, code) {
+export function virtualItem(key: string, ring: Ring, height: number, code: string): Candidate {
   const closed = closedRing(ring);
   return {
     key,
@@ -43,6 +45,7 @@ export function virtualItem(key, ring, height, code) {
     bounds: ringBounds(closed),
     area: ringArea(closed),
     code,
+    distance: 0,
     virtual: true,
   };
 }

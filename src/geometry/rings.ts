@@ -1,17 +1,21 @@
 import { CONFIG } from '../config.js';
 import { closedRing, distanceMeters, openRing, ringArea, ringContains, segmentDistance, toLocal } from './local.js';
+import type { Candidate, Point, Ring } from '../types.js';
+
+/** A directed edge between two vertex ids of a shared vertex table. */
+type Edge = [number, number];
+
+const keyOf = ([u, v]: Edge) => (u < v ? `${u}-${v}` : `${v}-${u}`);
 
 /**
  * Two rings on the same set of vertices: vertices of one that lie on an edge of the
  * other become vertices of that edge, and vertices within tolerance become one.
- * @param {number[][]} firstRing
- * @param {number[][]} secondRing
  */
-export function alignRings(firstRing, secondRing) {
+export function alignRings(firstRing: Ring, secondRing: Ring) {
   const tolerance = 0.1;
   const origin = firstRing[0];
-  const xy = (p) => toLocal(origin, p);
-  const counterClockwise = (ring) => {
+  const xy = (p: Point) => toLocal(origin, p);
+  const counterClockwise = (ring: Ring) => {
     const local = ring.map(xy);
     let sum = 0;
     for (let i = 0, j = local.length - 1; i < local.length; j = i++) {
@@ -22,9 +26,9 @@ export function alignRings(firstRing, secondRing) {
   const first = counterClockwise(openRing(firstRing));
   const second = counterClockwise(openRing(secondRing));
   if (first.length < 3 || second.length < 3) return null;
-  const withInserts = (ring, others) => {
-    const out = [];
-    ring.forEach((p, i) => {
+  const withInserts = (ring: Ring, others: Ring) => {
+    const out: Point[] = [];
+    ring.forEach((p, i: number) => {
       out.push(p);
       const q = ring[(i + 1) % ring.length];
       out.push(
@@ -40,16 +44,16 @@ export function alignRings(firstRing, secondRing) {
     });
     return out;
   };
-  const table = [];
-  const idOf = (p) => {
+  const table: Point[] = [];
+  const idOf = (p: Point) => {
     let index = table.findIndex((known) => distanceMeters(known, p) < tolerance);
     if (index < 0) index = table.push(p) - 1;
     return index;
   };
   const firstIds = withInserts(first, second).map(idOf);
   const secondIds = withInserts(second, first).map(idOf);
-  const edgesOf = (ids) => ids.map((v, i) => [v, ids[(i + 1) % ids.length]]).filter(([u, v]) => u !== v);
-  const keyOf = ([u, v]) => (u < v ? `${u}-${v}` : `${v}-${u}`);
+  const edgesOf = (ids: number[]) =>
+    ids.map((v, i): Edge => [v, ids[(i + 1) % ids.length]]).filter(([u, v]) => u !== v);
   const firstEdges = edgesOf(firstIds);
   const secondEdges = edgesOf(secondIds);
   return {
@@ -61,9 +65,9 @@ export function alignRings(firstRing, secondRing) {
 }
 
 /** The directed edges as one closed ring of vertices, or null when they make several rings. */
-export function chainEdges(edges, table) {
+export function chainEdges(edges: Edge[], table: Point[]): Ring | null {
   if (!edges.length) return null;
-  const next = new Map();
+  const next = new Map<number, number>();
   for (const [u, v] of edges) {
     if (next.has(u)) return null;
     next.set(u, v);
@@ -80,11 +84,8 @@ export function chainEdges(edges, table) {
  * The footprint without the part that stands against its edge, as one ring. The part
  * has to share a stretch of boundary with the footprint: a part in the middle would
  * leave a hole, and one across it would leave two pieces, so those return null.
- * @param {number[][]} baseRing
- * @param {number[][]} partRing
- * @returns {number[][] | null}
  */
-export function ringDifference(baseRing, partRing) {
+export function ringDifference(baseRing: Ring, partRing: Ring) {
   const aligned = alignRings(baseRing, partRing);
   if (!aligned) return null;
   const { table, keyOf, first: base, second: part } = aligned;
@@ -95,7 +96,7 @@ export function ringDifference(baseRing, partRing) {
   );
   if (!inside) return null;
   const ring = chainEdges(
-    [...base.edges.filter((edge) => !part.keys.has(keyOf(edge))), ...innerPart.map(([u, v]) => [v, u])],
+    [...base.edges.filter((edge) => !part.keys.has(keyOf(edge))), ...innerPart.map(([u, v]): Edge => [v, u])],
     table,
   );
   const expected = ringArea(baseRing) - ringArea(partRing);
@@ -105,11 +106,8 @@ export function ringDifference(baseRing, partRing) {
 /**
  * The outline around two footprints that share a wall. Footprints that overlap or only
  * touch at a point return null.
- * @param {number[][]} firstRing
- * @param {number[][]} secondRing
- * @returns {number[][] | null}
  */
-export function ringUnion(firstRing, secondRing) {
+export function ringUnion(firstRing: Ring, secondRing: Ring) {
   const aligned = alignRings(firstRing, secondRing);
   if (!aligned) return null;
   const { table, keyOf, first, second } = aligned;
@@ -130,15 +128,13 @@ export function ringUnion(firstRing, secondRing) {
  * enclose (a courtyard) as holes. Walls shared by two footprints cancel, and what is left
  * of the edges makes the outer ring and the rings of the holes. Null when the footprints
  * overlap, are not all joined by a wall, or touch only at a point.
- * @param {{ring: number[][]}[]} items
- * @returns {{ring: number[][], holes: number[][][]} | null}
  */
-export function unionShape(items) {
+export function unionShape(items: Candidate[]) {
   if (items.length < 2) return null;
   const tolerance = 0.1;
   const origin = items[0].ring[0];
-  const xy = (p) => toLocal(origin, p);
-  const turn = (ring) => ring.reduce((sum, p, i) => {
+  const xy = (p: Point) => toLocal(origin, p);
+  const turn = (ring: Ring) => ring.reduce((sum: number, p, i: number) => {
     const a = xy(ring[(i + ring.length - 1) % ring.length]);
     const b = xy(p);
     return sum + a[0] * b[1] - b[0] * a[1];
@@ -148,15 +144,15 @@ export function unionShape(items) {
     return turn(open) < 0 ? open.slice().reverse() : open;
   });
   if (rings.some((ring) => ring.length < 3)) return null;
-  const table = [];
-  const idOf = (p) => {
+  const table: Point[] = [];
+  const idOf = (p: Point) => {
     let index = table.findIndex((known) => distanceMeters(known, p) < tolerance);
     if (index < 0) index = table.push(p) - 1;
     return index;
   };
   const ids = rings.map((ring, which) => {
     const others = rings.filter((_, other) => other !== which).flat();
-    const out = [];
+    const out: Point[] = [];
     ring.forEach((p, i) => {
       out.push(p);
       const q = ring[(i + 1) % ring.length];
@@ -173,11 +169,10 @@ export function unionShape(items) {
     });
     return out.map(idOf);
   });
-  const keyOf = ([u, v]) => (u < v ? `${u}-${v}` : `${v}-${u}`);
-  const byKey = new Map();
+  const byKey = new Map<string, { edge: Edge; which: number }[]>();
   ids.forEach((list, which) => {
     list
-      .map((v, i) => [v, list[(i + 1) % list.length]])
+      .map((v, i): Edge => [v, list[(i + 1) % list.length]])
       .filter(([u, v]) => u !== v)
       .forEach((edge) => {
         const key = keyOf(edge);
@@ -185,8 +180,8 @@ export function unionShape(items) {
       });
   });
   const joined = new Map(items.map((_, i) => [i, i]));
-  const find = (i) => (joined.get(i) === i ? i : find(joined.get(i)));
-  const kept = [];
+  const find = (i: number): number => (joined.get(i) === i ? i : find(joined.get(i) as number));
+  const kept: Edge[] = [];
   for (const list of byKey.values()) {
     if (list.length === 1) kept.push(list[0].edge);
     else if (list.length === 2 && list[0].edge[0] === list[1].edge[1] && list[0].edge[1] === list[1].edge[0]) {
@@ -194,17 +189,17 @@ export function unionShape(items) {
     } else return null;
   }
   if (new Set(items.map((_, i) => find(i))).size !== 1) return null;
-  const next = new Map();
+  const next = new Map<number, number>();
   for (const [u, v] of kept) {
     if (next.has(u)) return null;
     next.set(u, v);
   }
-  const loops = [];
-  const seen = new Set();
+  const loops: Ring[] = [];
+  const seen = new Set<number>();
   for (const [start] of next) {
     if (seen.has(start)) continue;
-    const loop = [];
-    let id = start;
+    const loop: number[] = [];
+    let id: number | undefined = start;
     while (id !== undefined && !seen.has(id)) {
       seen.add(id);
       loop.push(id);
@@ -226,14 +221,14 @@ export function unionShape(items) {
 }
 
 /** One ring around footprints that share walls, in whatever order they touch. */
-export function unionAll(items) {
+export function unionAll(items: Candidate[]) {
   if (!items.length) return null;
   let ring = items[0].ring;
   const rest = items.slice(1);
   while (rest.length) {
     const index = rest.findIndex((item) => ringUnion(ring, item.ring));
     if (index < 0) return null;
-    ring = ringUnion(ring, rest[index].ring);
+    ring = ringUnion(ring, rest[index].ring) as Ring;
     rest.splice(index, 1);
   }
   return ring;

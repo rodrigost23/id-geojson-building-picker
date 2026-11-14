@@ -9,14 +9,16 @@ import { addressTags, applyTagsOnly, tagsOnlyText } from '../osm/address-tags.js
 import { addChangesetSource } from '../osm/changeset.js';
 import { classify, findExistingBuilding, hasPartsInside, insideRing, isMappedPart, partsInside } from '../osm/existing.js';
 import { heightValue, outlineTags, withSource } from '../osm/tags.js';
+import type { Candidate, Classification, EditorContext, OsmGraph, Point, Ring } from '../types.js';
 
 /** The footprint becomes a part of the bigger building it lies inside. */
-export function addToContainer(ctx, plan, primary, tiers, candidates) {
+export function addToContainer(ctx: EditorContext, plan: Classification, primary: Candidate, tiers: Candidate[], candidates: Candidate[]) {
+  if (!plan.outline || !plan.ring) return;
   const outline = ctx.graph().entity(plan.outline.id);
   const ring = plan.ring;
   const pool = candidates.filter((c) => insideRing(c, ring));
   const outlineHeight = Number(outline.tags.height);
-  const tagsFor = (item) => {
+  const tagsFor = (item: Candidate) => {
     const tags = partTags(item, pool);
     if (
       !tags.min_height &&
@@ -51,7 +53,7 @@ export function addToContainer(ctx, plan, primary, tiers, candidates) {
 }
 
 /** Adds or updates the outline from the footprint, then the tiers on it as parts. */
-export function addFootprint(ctx, loc, primary, candidates, forceNew, tiersOverride = null, replace = false, single = false) {
+export function addFootprint(ctx: EditorContext, loc: Point, primary: Candidate, candidates: Candidate[], forceNew: boolean, tiersOverride = null, replace = false, single = false) {
   let plan = classify(ctx, loc, primary, forceNew);
   // One building without parts: the existing outline, if any, takes this footprint.
   if (single && plan.outline) plan = { kind: 'update', outline: plan.outline };
@@ -109,7 +111,7 @@ export function addFootprint(ctx, loc, primary, candidates, forceNew, tiersOverr
     const way = ctx.graph().entity(outlineId);
     const height = tallest >= CONFIG.minHeight ? String(Math.round(tallest * 10) / 10) : null;
     if (height && way.tags.height !== height) {
-      ctx.perform((g) => g.replace(g.entity(outlineId).update({ tags: { ...g.entity(outlineId).tags, height } })), 'Set building height from Rio buildings service');
+      ctx.perform((g: OsmGraph) => g.replace(g.entity(outlineId).update({ tags: { ...g.entity(outlineId).tags, height } })), 'Set building height from Rio buildings service');
     }
     toast(
       `${plan.kind === 'update' ? 'Updated the existing building' : 'Building added'} as a single building` +
@@ -143,13 +145,13 @@ export function addFootprint(ctx, loc, primary, candidates, forceNew, tiersOverr
 }
 
 /** The footprint and the part on its edge become two buildings that share a wall. */
-export function addAsTwoBuildings(ctx, primary, part) {
+export function addAsTwoBuildings(ctx: EditorContext, primary: Candidate, part: Candidate) {
   const rest = ringDifference(primary.ring, part.ring);
   if (!rest) {
     toast('The part is not against the edge of the footprint, so it cannot be split in two buildings.');
     return;
   }
-  const tagsOf = (item) => {
+  const tagsOf = (item: Candidate) => {
     const tags = { ...CONFIG.baseTags };
     const height = heightValue(item.props);
     if (height) tags.height = height;
@@ -177,8 +179,8 @@ export function addAsTwoBuildings(ctx, primary, part) {
  * One building around the footprints, with a part for each of them and for what stands
  * on them: the way a single church or school with several bodies is mapped.
  */
-export function addAsGroup(ctx, bases, candidates, flat = false) {
-  let outline = bases[0].ring;
+export function addAsGroup(ctx: EditorContext, bases: Candidate[], candidates: Candidate[], flat = false) {
+  let outline: Ring | null = bases[0].ring;
   for (const base of bases.slice(1)) {
     outline = outline && ringUnion(outline, base.ring);
   }
@@ -186,7 +188,7 @@ export function addAsGroup(ctx, bases, candidates, flat = false) {
     toast('These footprints do not share a wall, so they cannot get one outline.');
     return;
   }
-  const parts = [];
+  const parts: any[] = [];
   [...bases, ...bases.flatMap((base) => stackAbove(base, candidates))].forEach((item) => {
     if (!parts.some((known) => known.key === item.key)) parts.push(item);
   });
@@ -216,7 +218,7 @@ export function addAsGroup(ctx, bases, candidates, flat = false) {
 }
 
 /** Alt+Shift+click: the building already mapped here gets the address and name, and keeps its shape. */
-export function tagsOnlyAt(ctx, loc, primary, candidates) {
+export function tagsOnlyAt(ctx: EditorContext, loc: Point, primary: Candidate, candidates: Candidate[]) {
   const found = findExistingBuilding(ctx, representativePoints(primary, loc));
   if (!found) {
     toast('No building is mapped here yet.');
@@ -227,7 +229,7 @@ export function tagsOnlyAt(ctx, loc, primary, candidates) {
     toast('The cadastre has no address for this footprint.');
     return;
   }
-  let result;
+  let result = { set: [] as string[], kept: [] as string[] };
   ctx.batch(() => {
     result = applyTagsOnly(ctx, found.way.id, CONFIG.sourceTag ? { ...wanted, source: CONFIG.sourceTag } : wanted);
   });

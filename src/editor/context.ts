@@ -1,15 +1,16 @@
+import type { EditorContext, Point } from '../types.js';
 /**
  * The openstreetmap.org embed keeps the editor context in a closure, so it is
  * captured by wrapping the factory function on the global iD namespace.
  */
 export function installContextHook() {
-  function wrapNamespace(namespace) {
+  function wrapNamespace(namespace: any) {
     if (!namespace || typeof namespace !== 'object') return namespace;
     return new Proxy(namespace, {
       get(target, prop) {
         const value = Reflect.get(target, prop, target);
         if (prop === 'coreContext' && typeof value === 'function') {
-          return function (...args) {
+          return function (this: unknown, ...args: any[]) {
             const created = value.apply(this, args);
             window.__buildingPickerContext = created;
             return created;
@@ -21,7 +22,7 @@ export function installContextHook() {
   }
 
   if (Object.getOwnPropertyDescriptor(window, 'iD')) return;
-  let stored;
+  let stored: any;
   Object.defineProperty(window, 'iD', {
     configurable: true,
     enumerable: true,
@@ -34,8 +35,8 @@ export function installContextHook() {
   });
 }
 
-export function wrapIdContext(raw) {
-  let batch = null;
+export function wrapIdContext(raw: any): EditorContext {
+  let batch: any = null;
   return {
     raw,
     lib: window.iD,
@@ -69,10 +70,10 @@ export function wrapIdContext(raw) {
   };
 }
 
-export function wrapRapidContext(raw, rapid) {
+export function wrapRapidContext(raw: any, rapid: any): EditorContext {
   const editor = raw.systems.editor;
   const Extent = raw.viewport.visibleExtent().constructor;
-  let batch = null;
+  let batch: any = null;
   return {
     raw,
     lib: {
@@ -113,7 +114,7 @@ export function wrapRapidContext(raw, rapid) {
       if (batch) batch.select = ids;
       else raw.enter('select-osm', { selection: { osm: ids } });
     },
-    projection: { invert: (point) => raw.viewport.unproject(point) },
+    projection: { invert: (point: Point) => raw.viewport.unproject(point) },
     project: (loc) => raw.viewport.project(loc),
     mapNode: () =>
       Array.from(document.querySelectorAll('.supersurface canvas')).find(
@@ -133,9 +134,9 @@ export function wrapRapidContext(raw, rapid) {
   };
 }
 
-let wrapped = null;
+let wrapped: any = null;
 
-export function getContext() {
+export function getContext(): EditorContext | null {
   const rapidRaw = window.rapidContext;
   const rapid = window.Rapid;
   if (rapidRaw && rapid && rapidRaw.systems && rapidRaw.systems.editor && rapidRaw.viewport) {

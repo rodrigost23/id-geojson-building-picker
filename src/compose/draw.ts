@@ -7,6 +7,7 @@ import { toast } from '../editor/toast.js';
 import { ringContains } from '../geometry/local.js';
 import { mapNodeOf, swallow } from '../gestures/events.js';
 import { PREVIEW_COLORS, SVG_NS } from '../gestures/preview.js';
+import type { EditorContext, OsmEntity, Ring } from '../types.js';
 
 export function composeDraw() {
   compose.frame = 0;
@@ -16,12 +17,14 @@ export function composeDraw() {
     compose.svg.style.display = 'none';
     return;
   }
-  const rect = mapNodeOf(ctx).getBoundingClientRect();
+  const mapNode = mapNodeOf(ctx);
+  if (!mapNode) return;
+  const rect = mapNode.getBoundingClientRect();
   css(compose.svg, { left: `${rect.left}px`, top: `${rect.top}px`, width: `${rect.width}px`, height: `${rect.height}px`, display: 'block' });
   const svg = compose.svg;
   while (svg.firstChild) svg.removeChild(svg.firstChild);
-  const points = (ring) => ring.map((p) => ctx.project(p).map((v) => v.toFixed(1)).join(',')).join(' ');
-  const polygon = (ring, color, width, fill, dash) => {
+  const points = (ring: Ring) => ring.map((p) => ctx.project(p).map((v) => v.toFixed(1)).join(',')).join(' ');
+  const polygon = (ring: Ring, color: string, width: number, fill: number, dash?: string) => {
     const node = document.createElementNS(SVG_NS, 'polygon');
     node.setAttribute('points', points(ring));
     node.setAttribute('fill', color);
@@ -32,9 +35,9 @@ export function composeDraw() {
     if (dash) node.setAttribute('stroke-dasharray', dash);
     svg.appendChild(node);
   };
-  const label = (ring, text) => {
+  const label = (ring: Ring, text: string) => {
     const open = ring.slice(0, -1);
-    const centre = [open.reduce((sum, p) => sum + p[0], 0) / open.length, open.reduce((sum, p) => sum + p[1], 0) / open.length];
+    const centre = [open.reduce((sum: number, p) => sum + p[0], 0) / open.length, open.reduce((sum: number, p) => sum + p[1], 0) / open.length];
     const [x, y] = ctx.project(centre);
     const node = document.createElementNS(SVG_NS, 'text');
     node.setAttribute('x', x.toFixed(1));
@@ -56,7 +59,7 @@ export function composeDraw() {
       const existing = building.existing;
       if (existing && existing.action !== 'create' && existing.action !== 'parts' && existing.action !== 'tags') {
         polygon(existing.ring, '#ff453a', 3, 0.08, '7 5');
-        if (existing.removeParts) existing.olds.forEach((old) => polygon(ctx.graph().childNodes(old).map((n) => n.loc), '#ff453a', 2, 0.08, '4 4'));
+        if (existing.removeParts) existing.olds.forEach((old) => polygon(ctx.graph().childNodes(old).map((n: OsmEntity) => n.loc), '#ff453a', 2, 0.08, '4 4'));
       }
     });
     plan.ignored.forEach((item) => polygon(item.ring, '#9a9a9a', 1.5, 0.05, '4 4'));
@@ -74,13 +77,14 @@ export function composeDraw() {
       if (!rows.length) label(building.outline.ring, building.outline.tags.height ? `${building.outline.tags.height} m` : 'n/a');
     });
   }
-  const focused = compose.items.find((item) => item.key === compose.focus) || (compose.groups.find((group) => group.id === compose.focus) || {}).ring;
-  const focusRing = focused && focused.ring ? focused.ring : Array.isArray(focused) ? focused : null;
+  const focusedItem = compose.items.find((item) => item.key === compose.focus);
+  const focusedGroup = compose.groups.find((group) => group.id === compose.focus);
+  const focusRing = focusedItem ? focusedItem.ring : focusedGroup ? focusedGroup.ring : null;
   if (focusRing) polygon(focusRing, '#ffffff', 4, 0.15);
   compose.frame = requestAnimationFrame(composeDraw);
 }
 
-export function composeOnKey(event) {
+export function composeOnKey(event: KeyboardEvent) {
   if (!compose.open) return;
   if (event.key === 'Escape') {
     swallow(event);
@@ -97,8 +101,10 @@ export function composeOnKey(event) {
 }
 
 /** With the panel open, the modifier and a click on a footprint changes its state instead of adding a building. */
-export function composeToggleAt(ctx, event) {
-  const rect = mapNodeOf(ctx).getBoundingClientRect();
+export function composeToggleAt(ctx: EditorContext, event: MouseEvent) {
+  const mapNode = mapNodeOf(ctx);
+  if (!mapNode) return;
+  const rect = mapNode.getBoundingClientRect();
   const loc = ctx.projection.invert([event.clientX - rect.left, event.clientY - rect.top]);
   const hit = compose.items.filter((item) => ringContains(item.ring, loc)).sort((a, b) => a.area - b.area)[0];
   if (!hit) {
@@ -108,8 +114,8 @@ export function composeToggleAt(ctx, event) {
   const base = compose.bases.find((entry) => entry.item.key === hit.key);
   if (base) {
     const order = ['in', 'apart', 'ignore'];
-    const labels = { in: 'in this building', apart: 'a separate building', ignore: 'left out' };
-    const next = order[(order.indexOf(compose.mode.get(hit.key)) + 1) % order.length];
+    const labels: Record<string, string> = { in: 'in this building', apart: 'a separate building', ignore: 'left out' };
+    const next = order[(order.indexOf(compose.mode.get(hit.key) ?? '') + 1) % order.length];
     compose.mode.set(hit.key, next);
     toast(`${describe(hit)}: ${labels[next]}.`);
   } else {

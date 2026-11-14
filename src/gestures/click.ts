@@ -12,7 +12,7 @@ import { mapNodeOf, metersPerPixel, shouldHandle, swallow } from './events.js';
 import { hidePreview, hover, schedulePreview } from './preview.js';
 import { addChangesetSource } from '../osm/changeset.js';
 
-export async function onClick(event) {
+export async function onClick(event: MouseEvent) {
   const ctx = getContext();
   if (!ctx || !shouldHandle(ctx, event)) return;
   swallow(event);
@@ -23,7 +23,9 @@ export async function onClick(event) {
   if (gate.busy) return;
   hidePreview();
 
-  const rect = mapNodeOf(ctx).getBoundingClientRect();
+  const mapNode = mapNodeOf(ctx);
+  if (!mapNode) return;
+  const rect = mapNode.getBoundingClientRect();
   const x = event.clientX - rect.left;
   const y = event.clientY - rect.top;
   const loc = ctx.projection.invert([x, y]);
@@ -51,7 +53,7 @@ export async function onClick(event) {
     if (ctx.graph() !== before) addChangesetSource(ctx);
   } catch (err) {
     console.error('[building-picker]', err);
-    toast(`Request failed: ${err.message}`);
+    toast(`Request failed: ${err instanceof Error ? err.message : String(err)}`);
   } finally {
     gate.busy = false;
     hover.cache = null;

@@ -11,13 +11,15 @@ import { isChoiceGesture, mapNodeOf, metersPerPixel, swallow } from './events.js
 import { hidePreview, hover } from './preview.js';
 
 /** Alt + right click on the map: opens the compose panel for the footprints there. */
-export async function onContextMenu(event) {
+export async function onContextMenu(event: MouseEvent) {
   const ctx = getContext();
   if (!ctx || !isChoiceGesture(ctx, event)) return;
   swallow(event);
   if (gate.busy) return;
   hidePreview();
-  const rect = mapNodeOf(ctx).getBoundingClientRect();
+  const mapNode = mapNodeOf(ctx);
+  if (!mapNode) return;
+  const rect = mapNode.getBoundingClientRect();
   const x = event.clientX - rect.left;
   const y = event.clientY - rect.top;
   const loc = ctx.projection.invert([x, y]);
@@ -36,7 +38,7 @@ export async function onContextMenu(event) {
     composeOpen();
   } catch (err) {
     console.error('[building-picker]', err);
-    toast(`Request failed: ${err.message}`);
+    toast(`Request failed: ${err instanceof Error ? err.message : String(err)}`);
   } finally {
     gate.busy = false;
     hover.cache = null;

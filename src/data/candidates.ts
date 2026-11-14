@@ -2,9 +2,10 @@ import { CONFIG } from '../config.js';
 import { addressOf } from './addresses.js';
 import { boundsOverlap, distanceToRing, ringContains } from '../geometry/local.js';
 import { buildTags, heightValue, priorityOf } from '../osm/tags.js';
+import type { Candidate, Point, Shape, Tags } from '../types.js';
 
 /** Recomputes distances to a point and sorts the nearest, highest priority first. */
-export function rankCandidates(candidates, loc) {
+export function rankCandidates(candidates: Candidate[], loc: Point) {
   return candidates
     .map((c) => ({ ...c, distance: ringContains(c.ring, loc) ? 0 : distanceToRing(c.ring, loc) }))
     .sort(
@@ -13,7 +14,7 @@ export function rankCandidates(candidates, loc) {
     );
 }
 
-export function shareInside(inner, outer) {
+export function shareInside(inner: Shape, outer: Shape) {
   const open = inner.ring.slice(0, -1);
   if (!open.length) return 0;
   const edgeToleranceMeters = 0.3;
@@ -24,7 +25,7 @@ export function shareInside(inner, outer) {
 }
 
 /** Share of interior sample points of inner that fall inside outer. */
-export function interiorShare(inner, outer) {
+export function interiorShare(inner: Shape, outer: Shape) {
   const open = inner.ring.slice(0, -1);
   if (!open.length) return 0;
   const cx = open.reduce((sum, p) => sum + p[0], 0) / open.length;
@@ -35,7 +36,7 @@ export function interiorShare(inner, outer) {
   return samples.filter((p) => ringContains(outer.ring, p)).length / samples.length;
 }
 
-export function heightOf(candidate) {
+export function heightOf(candidate: Candidate) {
   const raw = Number(candidate.props[CONFIG.heightProperty]);
   return Number.isFinite(raw) ? raw : 0;
 }
@@ -44,7 +45,7 @@ export function heightOf(candidate) {
  * A low, large footprint that holds much taller and smaller footprints is
  * a base or lot outline, not the building itself.
  */
-export function isBase(candidate, candidates) {
+export function isBase(candidate: Candidate, candidates: Candidate[]) {
   const [minGain, minAreaRatio, minBodies] = CONFIG.baseDetection;
   const taller = candidates.filter(
     (other) =>
@@ -75,14 +76,14 @@ export function isBase(candidate, candidates) {
 /**
  * For each footprint that is not a body, the body it stands on: the one it lies in most, the
  * smaller on a tie, or the one within the attach distance of its edge.
- * @returns {Map<string, any>} part key to body
+ * @returns part key to body
  */
-export function ownersOf(bodies, items) {
+export function ownersOf(bodies: Candidate[], items: Candidate[]) {
   const owner = new Map();
   items
     .filter((item) => !bodies.some((body) => body.key === item.key))
     .forEach((part) => {
-      let best = null;
+      let best: any = null;
       let score = 0;
       bodies.forEach((body) => {
         const share = Math.max(interiorShare(part, body), shareInside(part, body) * 0.9);
@@ -107,9 +108,8 @@ export function ownersOf(bodies, items) {
 /**
  * A low base with towers or other bodies standing on it is one building. Clicking the base or
  * any of the pieces on it gives the base and everything on it that is mapped by default.
- * @returns {{ primary: any, tiers: any[] } | null}
  */
-export function baseFamily(footprint, candidates) {
+export function baseFamily(footprint: Candidate, candidates: Candidate[]) {
   const bodies = candidates.filter((c) => CONFIG.baseCodes.includes(c.code));
   if (!bodies.length) return null;
   const rest = candidates.filter((c) => !bodies.some((body) => body.key === c.key));
@@ -120,13 +120,13 @@ export function baseFamily(footprint, candidates) {
   return tiers.length ? { primary: base, tiers } : null;
 }
 
-export function choosePrimary(pool, all) {
+export function choosePrimary(pool: Candidate[], all: Candidate[]) {
   const picked = pool.find((c) => !isBase(c, all)) || pool[0];
   const family = CONFIG.skipBases && picked ? baseFamily(picked, all) : null;
   return family ? family.primary : picked;
 }
 
-export function overlappingParts(primary, candidates) {
+export function overlappingParts(primary: Candidate, candidates: Candidate[]) {
   if (CONFIG.skipBases) {
     const family = baseFamily(primary, candidates);
     if (family && family.primary.key === primary.key) return family.tiers;
@@ -144,11 +144,8 @@ export function overlappingParts(primary, candidates) {
 /**
  * Points that lie inside the footprint, used to look for an existing building
  * even when the click itself landed just outside it.
- * @param {any} candidate
- * @param {number[]} loc
- * @returns {number[][]}
  */
-export function representativePoints(candidate, loc) {
+export function representativePoints(candidate: Candidate, loc: Point) {
   const open = candidate.ring.slice(0, -1);
   if (!open.length) return [];
   const cx = open.reduce((sum, p) => sum + p[0], 0) / open.length;
@@ -159,19 +156,19 @@ export function representativePoints(candidate, loc) {
     .slice(0, 12);
 }
 
-export function describe(candidate) {
+export function describe(candidate: Candidate) {
   const height = heightValue(candidate.props);
   const label = String(candidate.props[CONFIG.typeProperty] || candidate.code || 'part');
   return height ? `${label}, ${height} m` : label;
 }
 
-export function roundedHeight(candidate) {
+export function roundedHeight(candidate: Candidate) {
   return Math.round(heightOf(candidate) * 10) / 10;
 }
 
 /** The tallest footprint lower than this one that it sits on top of, if any. */
-export function supportOf(candidate, cluster) {
-  let best = null;
+export function supportOf(candidate: Candidate, cluster: Candidate[]) {
+  let best: any = null;
   cluster.forEach((other) => {
     if (other.key === candidate.key) return;
     if (heightOf(other) >= heightOf(candidate) - 0.05) return;
@@ -181,7 +178,7 @@ export function supportOf(candidate, cluster) {
   return best;
 }
 
-export function partTags(candidate, cluster) {
+export function partTags(candidate: Candidate, cluster: Candidate[]): Tags {
   const tags = buildTags(candidate.props, true);
   const support = supportOf(candidate, cluster);
   if (support && heightOf(support) >= 0.5) tags.min_height = String(roundedHeight(support));
@@ -192,9 +189,9 @@ export function partTags(candidate, cluster) {
  * The footprints that stand on this one: the ones overlapping it that come later in
  * the order of height, with the larger footprint first among equal heights.
  */
-export function stackAbove(item, candidates) {
-  const gain = (other) => heightOf(other) - heightOf(item);
-  const comesAfter = (other) =>
+export function stackAbove(item: Candidate, candidates: Candidate[]) {
+  const gain = (other: Candidate) => heightOf(other) - heightOf(item);
+  const comesAfter = (other: Candidate) =>
     gain(other) > 0.05 || (Math.abs(gain(other)) <= 0.05 && other.area < item.area);
   return candidates
     .filter(
@@ -207,14 +204,14 @@ export function stackAbove(item, candidates) {
     .sort((a, b) => heightOf(a) - heightOf(b));
 }
 
-export function partUse(code) {
+export function partUse(code: string) {
   if (CONFIG.neverCodes.includes(code)) return 'never';
   if (CONFIG.optionalCodes.includes(code)) return 'optional';
   return 'default';
 }
 
 /** The house number in the cadastre code: the last digits, when they are not all zero. */
-export function houseNumberOf(item) {
+export function houseNumberOf(item: Candidate) {
   const record = addressOf(item);
   if (record) return record.number;
   const code = String(item.props.CLNP || '').trim();

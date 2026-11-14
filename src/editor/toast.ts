@@ -1,4 +1,6 @@
-export function toast(message) {
+let hideTimer: ReturnType<typeof setTimeout> | undefined;
+
+export function toast(message: string) {
   console.info('[building-picker]', message);
   let box = document.getElementById('building-picker-toast');
   if (!box) {
@@ -10,10 +12,11 @@ export function toast(message) {
       'max-width:80vw;text-align:center;pointer-events:none;opacity:0;transition:opacity 0.2s;';
     document.body.appendChild(box);
   }
-  box.textContent = message;
-  box.style.opacity = '1';
-  clearTimeout(box._hideTimer);
-  box._hideTimer = setTimeout(() => {
-    box.style.opacity = '0';
+  const shown = box;
+  shown.textContent = message;
+  shown.style.opacity = '1';
+  clearTimeout(hideTimer);
+  hideTimer = setTimeout(() => {
+    shown.style.opacity = '0';
   }, 4500);
 }

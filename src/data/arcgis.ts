@@ -2,13 +2,9 @@ import { CONFIG } from '../config.js';
 import { interiorShare, rankCandidates, shareInside } from './candidates.js';
 import { distanceMeters, outerRing, ringArea, ringBounds } from '../geometry/local.js';
 import { typeCode } from '../osm/tags.js';
+import type { Point } from '../types.js';
 
-/**
- * @param {number[]} loc
- * @param {number} radiusMeters
- * @returns {Promise<any[]>}
- */
-export async function fetchCandidates(loc, radiusMeters) {
+export async function fetchCandidates(loc: Point, radiusMeters: number) {
   const params = new URLSearchParams({
     where: '1=1',
     geometry: JSON.stringify({ x: loc[0], y: loc[1], spatialReference: { wkid: 4326 } }),
@@ -28,8 +24,8 @@ export async function fetchCandidates(loc, radiusMeters) {
   const features = Array.isArray(data.features) ? data.features : [];
 
   const candidates = features
-    .filter((f) => f.geometry && /Polygon/.test(f.geometry.type))
-    .map((feature) => {
+    .filter((f: any) => f.geometry && /Polygon/.test(f.geometry.type))
+    .map((feature: any) => {
       const ring = outerRing(feature.geometry);
       const props = feature.properties || {};
       return {
@@ -51,11 +47,11 @@ export async function fetchCandidates(loc, radiusMeters) {
  * radius (a large condominium), the pieces standing on that base are fetched too, since a
  * tower can be farther from the click than the radius.
  */
-export async function fetchCandidatesWide(loc) {
+export async function fetchCandidatesWide(loc: Point) {
   const list = await fetchCandidates(loc, CONFIG.maxRadiusMeters);
   const holders = list.filter((c) => c.distance <= 0.05 && CONFIG.baseCodes.includes(c.code));
   const seen = new Set(list.map((c) => c.key));
-  const extra = [];
+  const extra: any[] = [];
   for (const holder of holders) {
     const [minX, minY, maxX, maxY] = holder.bounds;
     const corners = [[minX, minY], [minX, maxY], [maxX, minY], [maxX, maxY]];

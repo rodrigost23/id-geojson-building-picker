@@ -7,9 +7,11 @@ import { ringDifference, ringUnion, unionAll, unionShape } from '../geometry/rin
 import { FILL_KEYS, addressTags } from '../osm/address-tags.js';
 import { classify, insideRing, partsInside } from '../osm/existing.js';
 import { outlineTags } from '../osm/tags.js';
+import type { Candidate, EditorContext, OsmEntity, Point, Ring } from '../types.js';
+import type { BaseEntry, BuildingPlan, GroupInfo, PartPlan, Plan, PlanEntry } from '../compose/types.js';
 
-export function composeInit(loc, candidates, nearby) {
-  const usable = (item) => partUse(item.code) !== 'never';
+export function composeInit(loc: Point, candidates: Candidate[], nearby: Candidate[]) {
+  const usable = (item: Candidate) => partUse(item.code) !== 'never';
   const pool = nearby.filter(usable);
   candidates.filter(usable).forEach((item) => {
     if (!pool.some((known) => known.key === item.key) && nearby.some((n) => boundsOverlap(n.bounds, item.bounds))) {
@@ -41,9 +43,9 @@ export function composeInit(loc, candidates, nearby) {
  * which roof pieces touch across the divide between bases. A part can be promoted to a
  * base on purpose, for a footprint the service draws as the whole lot or yard.
  */
-export function composeLayout(fresh) {
+export function composeLayout(fresh: boolean) {
   const items = compose.items;
-  const isBody = (item) => CONFIG.baseCodes.includes(item.code) || compose.promoted.has(item.key);
+  const isBody = (item: Candidate) => CONFIG.baseCodes.includes(item.code) || compose.promoted.has(item.key);
   let bases = items.filter(isBody);
   if (!bases.length) {
     bases = items.filter(
@@ -51,7 +53,7 @@ export function composeLayout(fresh) {
     );
   }
   const owner = new Map([...ownersOf(bases, items)].map(([key, base]) => [key, base.key]));
-  const sorted = (list) =>
+  const sorted = (list: Candidate[]) =>
     list.slice().sort((a, b) => (Math.abs(heightOf(a) - heightOf(b)) > 0.05 ? heightOf(a) - heightOf(b) : b.area - a.area));
   compose.bases = bases.map((base) => ({
     item: base,
@@ -74,8 +76,9 @@ export function composeLayout(fresh) {
   }
 
   // Roof pieces of different bases that touch across the divide between the bases.
-  const parent = new Map();
-  const find = (key) => (parent.get(key) === key ? key : (parent.set(key, find(parent.get(key))), parent.get(key)));
+  const parent = new Map<string, string>();
+  const find = (key: string): string =>
+    parent.get(key) === key ? key : (parent.set(key, find(parent.get(key) as string)), parent.get(key) as string);
   const all = compose.bases.flatMap((entry) => entry.parts.map((part) => ({ part, base: entry.item.key })));
   all.forEach(({ part }) => parent.set(part.key, part.key));
   for (let i = 0; i < all.length; i++) {
@@ -84,7 +87,7 @@ export function composeLayout(fresh) {
       if (ringUnion(all[i].part.ring, all[j].part.ring)) parent.set(find(all[i].part.key), find(all[j].part.key));
     }
   }
-  const byRoot = new Map();
+  const byRoot = new Map<string, Candidate[]>();
   all.forEach(({ part }) => {
     const key = find(part.key);
     byRoot.set(key, [...(byRoot.get(key) || []), part]);
@@ -100,13 +103,14 @@ export function composeLayout(fresh) {
 }
 
 /** Turns a part into a building of its own, or back into a part. */
-export function composeTogglePromoted(key) {
+export function composeTogglePromoted(key: string) {
   const before = new Map(compose.bases.flatMap((entry) => entry.parts.map((part) => [part.key, entry.item.key])));
   if (compose.promoted.has(key)) {
     compose.promoted.delete(key);
     compose.mode.delete(key);
     composeLayout(false);
-    if (compose.items.find((item) => item.key === key) && !compose.include.has(key) && partUse(compose.items.find((item) => item.key === key).code) === 'default') {
+    const unpromoted = compose.items.find((item) => item.key === key);
+    if (unpromoted && !compose.include.has(key) && partUse(unpromoted.code) === 'default') {
       compose.include.add(key);
     }
   } else {
@@ -128,15 +132,15 @@ export function composeTogglePromoted(key) {
   });
 }
 
-export function composeUnionHeight(baseItems) {
+export function composeUnionHeight(baseItems: Candidate[]) {
   const options = [...new Set(baseItems.map(roundedHeight))].sort((a, b) => a - b);
-  if (options.includes(compose.unionHeight)) return { options, value: compose.unionHeight };
+  if (compose.unionHeight !== null && options.includes(compose.unionHeight)) return { options, value: compose.unionHeight };
   const largest = baseItems.slice().sort((a, b) => b.area - a.area)[0];
   return { options, value: roundedHeight(largest) };
 }
 
 /** The building for one set of bases: outline, parts and what to do with a building already there. */
-export function composeBuilding(ctx, entry, plan) {
+export function composeBuilding(ctx: EditorContext, entry: PlanEntry, plan: Plan): BuildingPlan | null {
   const s = compose;
   const baseItems = entry.bases.map((base) => base.item);
   let shape = null;
@@ -152,7 +156,7 @@ export function composeBuilding(ctx, entry, plan) {
   const outlineRing = shape.ring;
   const holes = shape.holes;
   const merged = baseItems.length > 1 && s.unionBases;
-  const uppers = [];
+  const uppers: any[] = [];
   entry.bases.forEach((base) =>
     base.parts.forEach((part) => {
       if (s.include.has(part.key)) uppers.push(part);
@@ -160,8 +164,8 @@ export function composeBuilding(ctx, entry, plan) {
     }),
   );
 
-  let ground = null;
-  const baseParts = [];
+  let ground: Candidate | null = null;
+  const baseParts: Candidate[] = [];
   if (merged) {
     const { value } = composeUnionHeight(baseItems);
     const tallest = baseItems.slice().sort((a, b) => b.area - a.area)[0];
@@ -189,16 +193,16 @@ export function composeBuilding(ctx, entry, plan) {
     if (!entry.main || here.length < 2 || owners.size < 2) return;
     const heights = [...new Set(here.map(roundedHeight))].sort((a, b) => a - b);
     const spread = heights[heights.length - 1] - heights[0];
-    const info = {
+    const info: GroupInfo = {
       enabled: true,
       reason: '',
       heights,
       count: here.length,
       on: s.groupOn.has(group.id)
-        ? s.groupOn.get(group.id)
+        ? (s.groupOn.get(group.id) as boolean)
         : spread <= CONFIG.unionDefaultSpread && here.every((member) => partUse(member.code) === 'default'),
     };
-    let ring = null;
+    let ring: Ring | null = null;
     if (!merged) {
       info.enabled = false;
       info.reason = 'Merge the bases into one body first.';
@@ -213,9 +217,9 @@ export function composeBuilding(ctx, entry, plan) {
       }
     }
     plan.groupInfo.set(group.id, info);
-    if (info.enabled && info.on && !s.flat) {
+    if (info.enabled && info.on && !s.flat && ring) {
       const chosen = s.groupHeight.get(group.id);
-      const value = heights.includes(chosen) ? chosen : heights[heights.length - 1];
+      const value = chosen !== undefined && heights.includes(chosen) ? chosen : heights[heights.length - 1];
       info.height = value;
       const sample = here.slice().sort((a, b) => heightOf(b) - heightOf(a))[0];
       const virtual = virtualItem(`merge-${group.id}`, ring, value, sample.code);
@@ -226,7 +230,7 @@ export function composeBuilding(ctx, entry, plan) {
   });
 
   const cluster = [...(ground ? [ground] : []), ...baseParts, ...upperItems];
-  const tagsOf = (item) => {
+  const tagsOf = (item: Candidate) => {
     const tags = partTags(item, cluster);
     const kind = CONFIG.partKinds[item.code];
     if (kind) tags['building:part'] = kind;
@@ -240,7 +244,7 @@ export function composeBuilding(ctx, entry, plan) {
   const record = addressFor([...baseItems].sort((a, b) => b.area - a.area));
   Object.assign(outlineBase, addressTags(record, s.fields));
 
-  const parts = [];
+  const parts: any[] = [];
   if (!s.flat) {
     const rows = [
       ...baseParts.map((item) => ({ item, role: 'base' })),
@@ -248,10 +252,10 @@ export function composeBuilding(ctx, entry, plan) {
     ];
     rows.forEach(({ item, role }) => parts.push({ item, role, tags: tagsOf(item), ring: item.ring }));
   }
-  const needsGround = Boolean(ground) && !s.flat && upperItems.length > 0;
-  const groundPart = needsGround ? { item: ground, role: 'ground', tags: tagsOf(ground), ring: ground.ring } : null;
+  const needsGround = !s.flat && upperItems.length > 0;
+  const groundPart: PartPlan | null = ground && needsGround ? { item: ground, role: 'ground', tags: tagsOf(ground), ring: ground.ring } : null;
 
-  const building = {
+  const building: BuildingPlan = {
     address: record,
     main: entry.main,
     flat: s.flat,
@@ -266,9 +270,9 @@ export function composeBuilding(ctx, entry, plan) {
   };
 
   const probe = virtualItem('outline', outlineRing, top, 'A101');
-  const found = classify(ctx, s.loc, probe, false, true);
+  const found = classify(ctx, s.loc as Point, probe, false, true);
   if (found.outline) {
-    const ring = ctx.graph().childNodes(found.outline).map((node) => node.loc);
+    const ring = ctx.graph().childNodes(found.outline).map((node: OsmEntity) => node.loc);
     const olds = partsInside(ctx, found.outline);
     const options = [
       { value: 'update', label: `Update its outline${olds.length ? ` (it has ${olds.length} part${olds.length === 1 ? '' : 's'})` : ''}`, enabled: found.kind !== 'create' && (!found.relation || holes.length > 0), reason: found.relation && !holes.length ? 'It is a multipolygon and the new outline has no hole.' : '' },
@@ -308,7 +312,7 @@ export function composeBuilding(ctx, entry, plan) {
  * A part marked as split off becomes a building of its own and the base loses its footprint,
  * so the base keeps the rest of its shape. Parts standing on the split part go with it.
  */
-export function composeExpand(base, plan) {
+export function composeExpand(base: BaseEntry, plan: Plan): { main: BaseEntry; extra: BaseEntry[] } | null {
   const splits = base.parts.filter((part) => compose.split.has(part.key));
   if (!splits.length) return { main: base, extra: [] };
   let ring = base.item.ring;
@@ -334,12 +338,12 @@ export function composeExpand(base, plan) {
   };
 }
 
-export function composePlan(ctx) {
+export function composePlan(ctx: EditorContext): Plan {
   const s = compose;
-  const plan = { buildings: [], ignored: [], notes: [], ok: false, unionInfo: null, groupInfo: new Map() };
-  const inBases = [];
-  const entries = [];
-  const extras = [];
+  const plan: Plan = { buildings: [], ignored: [], notes: [], ok: false, unionInfo: null, groupInfo: new Map() };
+  const inBases: BaseEntry[] = [];
+  const entries: PlanEntry[] = [];
+  const extras: BaseEntry[] = [];
   for (const base of s.bases) {
     const mode = s.mode.get(base.item.key);
     if (mode === 'ignore') {
