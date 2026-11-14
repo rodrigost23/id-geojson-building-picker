@@ -23,7 +23,8 @@ function start() {
   document.addEventListener('click', onClick, true);
   document.addEventListener('keydown', composeOnKey, true);
   window.addEventListener('resize', composePlace);
-  toast(`Building picker ${VERSION} ready. Hold Alt to preview, click to add. Alt+Ctrl: force a new building. Alt+Shift: only address and name. Alt+right click: choose.`);
+  const build = import.meta.env.DEV ? `${VERSION} (dev server)` : VERSION;
+  toast(`Building picker ${build} ready. Hold Alt to preview, click to add. Alt+Ctrl: force a new building. Alt+Shift: only address and name. Alt+right click: choose.`);
 }
 
 const startedAt = Date.now();

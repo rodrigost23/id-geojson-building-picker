@@ -1,11 +1,12 @@
 {
   "name": "id-geojson-building-picker",
-  "version": "0.13.2",
+  "version": "0.14.0",
   "private": true,
   "type": "module",
   "description": "Userscript for the iD and Rapid OpenStreetMap editors that adds Rio de Janeiro building footprints from the city ArcGIS service.",
   "scripts": {
     "dev": "vite",
+    "watch": "vite build --watch",
     "build": "vite build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
