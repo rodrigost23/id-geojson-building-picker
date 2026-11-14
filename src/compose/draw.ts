@@ -182,8 +182,6 @@ export function composeDraw() {
     disc.setAttribute('r', String(hover ? radius + 2 : radius));
     disc.setAttribute('fill', plan.ok ? '#30d158' : BUILDING_COLORS['0']);
     disc.setAttribute('fill-opacity', plan.ok ? '1' : '0.75');
-    disc.setAttribute('stroke', '#0b0e12');
-    disc.setAttribute('stroke-width', '2');
     svg.appendChild(disc);
     const tick = document.createElementNS(SVG_NS, 'path');
     tick.setAttribute('d', `M${(x - 5).toFixed(1)} ${(y + 0.5).toFixed(1)}L${(x - 1.5).toFixed(1)} ${(y + 4).toFixed(1)}L${(x + 5).toFixed(1)} ${(y - 3.5).toFixed(1)}`);
