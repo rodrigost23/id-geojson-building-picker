@@ -98,8 +98,11 @@ describe('compose panel', () => {
     const panel = document.getElementById('building-picker-panel');
     console.log(panel.textContent.replace(/\s+/g, ' ').slice(0, 900));
     const versionLabel = new RegExp('Building picker ' + VERSION.replace(/\./g, '\\.'));
-    check('panel shows version, heights and merge controls', versionLabel.test(panel.textContent) && /Merge the bases into one body/.test(panel.textContent) && /Merge 2 roof pieces/.test(panel.textContent) && /10\.1 m high/.test(panel.textContent));
+    check('panel shows version, heights and merge controls', versionLabel.test(panel.textContent) && /Merge bases/.test(panel.textContent) && /Merge 2 roof pieces/.test(panel.textContent) && /10\.1 m/.test(panel.textContent));
     check('footprints are drawn as shapes in the panel', panel.querySelectorAll('svg path[d]').length >= 2);
+    check('the summary uses no tag names', !/street=|housenumber=|building:levels=/.test(panel.textContent));
+    check('the footer with the apply button is outside the scrolling body', !panel.querySelector('[data-body]').contains(Array.from(panel.querySelectorAll('button')).find((b) => /^Apply \d+ building/.test(b.textContent))));
+    check('nothing in the panel folds', !panel.querySelector('[aria-expanded]'));
     check('no style elements were added', document.querySelectorAll('style').length === 0);
     check('panel position set from style object', panel.style.position === 'fixed' && panel.style.display === 'flex');
   });

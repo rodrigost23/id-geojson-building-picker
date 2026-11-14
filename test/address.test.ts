@@ -130,7 +130,7 @@ describe('address', () => {
 
     const ctx8 = mkctx(); const m8 = api.newBuildingActions(ctx8, primary, { building: 'yes' }); ctx8.perform(...m8.actions);
     api.composeInit(loc, cands, near); C.open = true; C.plan = api.composePlan(ctx8); api.composeRender();
-    check('panel offers the tags-only choice for a mapped building', /Only set its address and name, keep its shape/.test(panel.textContent));
+    check('panel offers the tags-only choice for a mapped building', /Tags only/.test(panel.textContent));
   });
 
   it('credits the source on objects and on the changeset', () => {
