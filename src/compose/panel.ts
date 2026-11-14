@@ -365,6 +365,9 @@ function composeRow(spec: RowSpec) {
     position: 'relative',
     marginLeft: spec.nested ? '16px' : '0',
   });
+  row.setAttribute('data-focus-key', spec.focusKey);
+  row.setAttribute('data-rest', resting);
+  if (spec.quiet) row.setAttribute('data-quiet', '');
   if (spec.nested) {
     row.appendChild(make('span', { position: 'absolute', left: '-9px', top: '-4px', height: 'calc(50% + 4px)', width: '9px', boxSizing: 'border-box', borderLeft: `2px solid ${INK.line}`, borderBottom: `2px solid ${INK.line}`, borderBottomLeftRadius: '6px' }));
   }
@@ -387,6 +390,21 @@ function composeRow(spec: RowSpec) {
     if (spec.quiet) row.style.opacity = '0.7';
   });
   return row;
+}
+
+/**
+ * Highlights the row of a footprint, for when the cursor is over it on the map, and scrolls the row into
+ * view. The panel is not drawn again, so a hover on the map costs nothing.
+ */
+export function composeHighlightRow(key: string | null) {
+  const panel = compose.panel;
+  if (!panel) return;
+  panel.querySelectorAll<HTMLElement>('[data-focus-key]').forEach((row) => {
+    const on = key !== null && row.getAttribute('data-focus-key') === key;
+    row.style.background = on ? INK.rowHigh : row.getAttribute('data-rest') || INK.row;
+    if (row.hasAttribute('data-quiet')) row.style.opacity = on ? '1' : '0.7';
+    if (on) row.scrollIntoView({ block: 'nearest' });
+  });
 }
 
 /**

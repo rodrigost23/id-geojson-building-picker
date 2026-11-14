@@ -1,3 +1,4 @@
+import { composeHoverAt, composeHoverEnd } from '../compose/draw.js';
 import { compose } from '../compose/state.js';
 import { CONFIG } from '../config.js';
 import { addressFor, fetchAddresses } from '../data/addresses.js';
@@ -61,7 +62,9 @@ export const hover: HoverState = {
  * style element, so a page policy that drops those does not drop this one.
  */
 export function addCursorRule() {
-  const rule = 'html.building-picker-armed, html.building-picker-armed * { cursor: copy !important; }';
+  const rule =
+    'html.building-picker-armed, html.building-picker-armed * { cursor: copy !important; }' +
+    'html.building-picker-toggle, html.building-picker-toggle * { cursor: pointer !important; }';
   try {
     const sheet = new CSSStyleSheet();
     sheet.replaceSync(rule);
@@ -235,13 +238,39 @@ export function schedulePreview() {
   hover.timer = setTimeout(refreshPreview, 90);
 }
 
+/**
+ * With the panel open, holding the modifier over the map outlines the footprint under the cursor, in the
+ * map and in the panel, changes the cursor, and labels what a click would do. Returns whether it took over.
+ */
+function composeHover(ctx: EditorContext, armed: boolean) {
+  if (!compose.open) return false;
+  if (!armed || !hover.inMap) {
+    hidePreview();
+    composeHoverEnd();
+    return true;
+  }
+  ensurePreviewElements();
+  const step = composeHoverAt(ctx, hover.x, hover.y);
+  if (!step || !hover.label) {
+    hidePreviewShapes();
+    return true;
+  }
+  hover.label.textContent = step.blocked ? step.text : `${step.text}\nClick to change it`;
+  hover.label.style.display = 'block';
+  hover.label.style.left = `${hover.x + 16}px`;
+  hover.label.style.top = `${hover.y + 18}px`;
+  return true;
+}
+
 export function updateHover(event: MouseEvent) {
   const ctx = getContext();
   if (!ctx) return;
   hover.x = event.clientX;
   hover.y = event.clientY;
   hover.inMap = overMap(ctx, event.target);
-  if (event[CONFIG.modifierKey] && hover.inMap && !gate.busy && !compose.open) {
+  const armed = Boolean(event[CONFIG.modifierKey]);
+  if (composeHover(ctx, armed)) return;
+  if (armed && hover.inMap && !gate.busy) {
     ensurePreviewElements();
     schedulePreview();
   } else {
@@ -253,6 +282,8 @@ export function onKey(event: KeyboardEvent) {
   const modifier = CONFIG.modifierKey.replace('Key', '');
   const isModifier = event.key && event.key.toLowerCase() === modifier;
   if (!isModifier) return;
+  const ctx = getContext();
+  if (ctx && composeHover(ctx, event.type === 'keydown')) return;
   if (event.type === 'keydown' && hover.inMap && !gate.busy) {
     ensurePreviewElements();
     schedulePreview();

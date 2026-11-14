@@ -103,6 +103,14 @@ describe('compose panel', () => {
     check('the summary uses no tag names', !/street=|housenumber=|building:levels=/.test(panel.textContent));
     check('the footer with the apply button is outside the scrolling body', !panel.querySelector('[data-body]').contains(Array.from(panel.querySelectorAll('button')).find((b) => /^Apply \d+ building/.test(b.textContent))));
     check('nothing in the panel folds', !panel.querySelector('[aria-expanded]'));
+    const rowKey = C.bases[0].item.key;
+    const row = panel.querySelector('[data-focus-key="' + rowKey + '"]');
+    const resting = row.style.background;
+    row.scrollIntoView = () => {};
+    api.composeHighlightRow(rowKey);
+    check('the row of a footprint is highlighted from the map', row.style.background !== resting);
+    api.composeHighlightRow(null);
+    check('the highlight goes away with the cursor', row.style.background === resting);
     check('no style elements were added', document.querySelectorAll('style').length === 0);
     check('panel position set from style object', panel.style.position === 'fixed' && panel.style.display === 'flex');
   });
@@ -178,6 +186,25 @@ describe('compose panel', () => {
     } else {
       check('address only explains why it cannot run', Boolean(state.reason));
     }
+  });
+
+  it('steps a footprint through the states in the order of the icons', () => {
+    initFound();
+    const base = C.bases.find((x) => x.item.key === found.a.key);
+    const part = base.parts.find((p) => api.partUse(p.code) === 'default') || base.parts[0];
+    C.mode.set(base.item.key, 'in');
+    const state = () => (C.split.has(part.key) ? 'own' : C.include.has(part.key) ? 'in' : 'out');
+    C.include.add(part.key); C.split.delete(part.key);
+    const seen = [state()];
+    for (let i = 0; i < 3; i++) { api.composeStepFor(part).run(); seen.push(state()); }
+    check('a part goes in, own, out and back in', seen.join(',') === 'in,own,out,in');
+    const modes = [C.mode.get(base.item.key)];
+    for (let i = 0; i < 3; i++) { api.composeStepFor(base.item).run(); modes.push(C.mode.get(base.item.key)); }
+    check('a base goes in, apart, ignore and back in', modes.join(',') === 'in,apart,ignore,in');
+    C.mode.set(base.item.key, 'ignore');
+    const blocked = api.composeStepFor(part);
+    check('a part of a left-out base cannot be stepped', blocked.blocked && /left out/.test(blocked.text));
+    check('the step says what the click will do', /in the building|own|left out/.test(api.composeStepFor(base.item).text));
   });
 
   it('cuts a left-out part from the outline of its base', () => {
