@@ -32,7 +32,8 @@ export const PANEL_STYLE = {
   position: 'fixed',
   zIndex: '99996',
   boxSizing: 'border-box',
-  overflowY: 'auto',
+  flexDirection: 'column',
+  overflow: 'hidden',
   padding: '0',
   borderRadius: '8px',
   border: `1px solid ${INK.line}`,
@@ -45,6 +46,20 @@ export const PANEL_STYLE = {
 
 /** Whether the field list of the address section is open. It resets whenever the panel opens. */
 let addressOpen = false;
+
+/** Every choice the panel holds, as text. Comparing it with the text from when the panel opened tells whether anything was changed. */
+function composeSignature() {
+  const entries = (map: Map<string, unknown>) => [...map.entries()].map(([key, value]) => `${key}=${String(value)}`).sort().join(',');
+  const keys = (set: Set<string>) => [...set].sort().join(',');
+  return [
+    entries(compose.mode), keys(compose.include), keys(compose.split), keys(compose.cut), keys(compose.promoted),
+    compose.flat, compose.tags, compose.unionBases, compose.unionHeight, entries(compose.groupOn), entries(compose.groupHeight),
+    compose.existingAction, compose.removeParts, JSON.stringify(compose.fields),
+  ].join('|');
+}
+
+/** The choices as they were when the panel opened. */
+let baseline = '';
 
 export function css<T extends HTMLElement | SVGElement>(node: T, declarations: Record<string, string>): T {
   Object.assign(node.style, declarations);
@@ -96,6 +111,7 @@ export function composeOpen() {
   compose.open = true;
   compose.checked = false;
   addressOpen = false;
+  baseline = composeSignature();
   composeRefresh();
 }
 
@@ -312,24 +328,21 @@ function composeCardTop(thumb: SVGSVGElement, title: string, detail: string, sid
 }
 
 /**
- * The apply buttons under the title. Each one finishes the job in one click: the current
- * choices, or the current choices with one change. Hovering a button previews it on the map
+ * The presets at the top. Each one applies at once with one change from the defaults, so they
+ * are only offered while nothing below has been changed. Hovering one previews it on the map
  * without touching the panel state.
  */
 function composeShortcuts(panel: HTMLElement, plan: Plan | null) {
   const ctx = getContext();
-  if (!ctx) return;
+  if (!ctx || composeSignature() !== baseline) return;
   const section = composeSection(panel, 'Apply in one click');
-  const idle = 'The buttons use the choices below.';
+  const idle = 'Applies right away. Change anything below and these go away.';
   const hint = make('div', { color: INK.muted, fontSize: '12px', minHeight: '16px' }, idle);
   const preview = (kind: ShortcutKind | null) => {
     compose.plan = kind ? composePlanFor(ctx, kind) : composePlan(ctx);
     hint.textContent = kind ? `Preview: ${composeSummary(compose.plan)}` : idle;
   };
-  const count = plan ? plan.buildings.length : 0;
-  const addOnly = Boolean(plan && plan.buildings.length && plan.buildings.every((building) => building.existing && building.existing.action === 'tags'));
   const defs: [ShortcutKind, string][] = [
-    ['add', addOnly ? 'Add address, keep shape' : count ? `Apply ${count} building${count === 1 ? '' : 's'}` : 'Nothing to apply'],
     ['flat', 'As one building'],
     ['geometry', 'Geometry only'],
     ['address', 'Address only, keep shape'],
@@ -339,17 +352,15 @@ function composeShortcuts(panel: HTMLElement, plan: Plan | null) {
   defs.forEach(([kind, label]) => {
     const state = shortcutState(ctx, kind, plan);
     if (!state.shown) return;
-    const primary = kind === 'add';
     const button = make('button', {
       padding: '8px 10px',
-      border: primary ? `1px solid ${STATE_COLORS.in}` : `1px solid ${INK.line}`,
+      border: `1px solid ${INK.line}`,
       borderRadius: '6px',
-      background: primary ? STATE_COLORS.in : 'transparent',
-      color: primary ? '#04121f' : INK.text,
+      background: 'transparent',
+      color: INK.text,
       cursor: state.enabled ? 'pointer' : 'not-allowed',
       opacity: state.enabled ? '1' : '0.4',
-      font: `${primary ? '600' : '500'} 13px system-ui, sans-serif`,
-      gridColumn: primary ? '1 / -1' : 'auto',
+      font: '500 13px system-ui, sans-serif',
     }, label);
     button.disabled = !state.enabled;
     if (!state.enabled && state.reason) button.title = state.reason;
@@ -359,6 +370,13 @@ function composeShortcuts(panel: HTMLElement, plan: Plan | null) {
     grid.appendChild(button);
   });
   section.append(grid, hint);
+}
+
+/** The text of the apply button: what it will do with the choices as they are now. */
+function composeApplyLabel(plan: Plan) {
+  if (plan.buildings.every((building) => building.existing && building.existing.action === 'tags')) return 'Add address, keep shape';
+  const count = plan.buildings.length;
+  return `Apply ${count} building${count === 1 ? '' : 's'}`;
 }
 
 /** What the plan will make, one card per building. */
@@ -681,29 +699,51 @@ export function composeRender() {
     return;
   }
   composePlace();
-  panel.style.display = 'block';
+  panel.style.display = 'flex';
+  // The scroll position survives a redraw, so changing an option far down does not jump to the top.
+  const previous = panel.querySelector('[data-body]');
+  const scrolled = previous ? previous.scrollTop : 0;
   panel.textContent = '';
   const plan = compose.plan;
-  const titleRow = make('div', { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: '8px', padding: '12px 14px 4px' });
+  const titleRow = make('div', { flex: 'none', display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: '8px', padding: '12px 14px 8px' });
   titleRow.append(make('strong', { fontSize: '14px' }, `Building picker ${VERSION}`), make('span', { color: INK.muted, fontSize: '12px' }, 'Enter applies, Esc cancels'));
   panel.appendChild(titleRow);
 
-  composeShortcuts(panel, plan);
-  composeResult(panel, plan);
-  composeFootprints(panel);
-  composeOptions(panel, plan);
-  composeExisting(panel, plan);
-  composeAddress(panel, plan);
-
+  // Only the body scrolls. The apply button below it is always on screen.
+  const body = make('div', { flex: '1 1 auto', minHeight: '0', overflowY: 'auto' });
+  body.setAttribute('data-body', '');
+  panel.appendChild(body);
+  composeShortcuts(body, plan);
+  composeResult(body, plan);
+  composeFootprints(body);
+  composeOptions(body, plan);
+  composeExisting(body, plan);
+  composeAddress(body, plan);
   if (plan && plan.notes.length) {
-    const notes = composeSection(panel);
+    const notes = composeSection(body);
     plan.notes.forEach((note) => notes.appendChild(make('div', { color: INK.warn }, note)));
   }
-  const foot = composeSection(panel);
-  css(foot, { flexDirection: 'row' });
+
+  const foot = make('div', { flex: 'none', display: 'flex', gap: '8px', padding: '10px 14px 12px', borderTop: `1px solid ${INK.line}`, background: INK.slab });
   const cancel = make('button', { padding: '8px 12px', border: `1px solid ${INK.line}`, borderRadius: '6px', background: 'transparent', color: INK.text, font: '600 13px system-ui, sans-serif', cursor: 'pointer' }, 'Cancel');
   cancel.addEventListener('click', composeClose);
-  foot.appendChild(cancel);
+  const ready = Boolean(plan && plan.ok && plan.buildings.length);
+  const apply = make('button', {
+    flex: '1',
+    padding: '8px 12px',
+    border: `1px solid ${STATE_COLORS.in}`,
+    borderRadius: '6px',
+    background: STATE_COLORS.in,
+    color: '#04121f',
+    font: '600 13px system-ui, sans-serif',
+    cursor: ready ? 'pointer' : 'not-allowed',
+    opacity: ready ? '1' : '0.4',
+  }, plan && plan.buildings.length ? composeApplyLabel(plan) : 'Nothing to apply');
+  apply.disabled = !ready;
+  apply.addEventListener('click', () => composeShortcutApply('add'));
+  foot.append(cancel, apply);
+  panel.appendChild(foot);
+  body.scrollTop = scrolled;
   if (!compose.checked) {
     compose.checked = true;
     composeSelfCheck();

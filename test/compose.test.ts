@@ -101,7 +101,7 @@ describe('compose panel', () => {
     check('panel shows version, heights and merge controls', versionLabel.test(panel.textContent) && /Merge the bases into one body/.test(panel.textContent) && /Merge 2 roof pieces/.test(panel.textContent) && /10\.1 m high/.test(panel.textContent));
     check('footprints are drawn as shapes in the panel', panel.querySelectorAll('svg path[d]').length >= 2);
     check('no style elements were added', document.querySelectorAll('style').length === 0);
-    check('panel position set from style object', panel.style.position === 'fixed' && panel.style.display === 'block');
+    check('panel position set from style object', panel.style.position === 'fixed' && panel.style.display === 'flex');
   });
 
   it('promotes a part to the building when its base is only the yard', () => {
