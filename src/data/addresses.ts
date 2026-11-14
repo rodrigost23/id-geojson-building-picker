@@ -32,6 +32,25 @@ export function cleanText(value: unknown): string | null {
   return text || null;
 }
 
+/**
+ * Spells out the abbreviations of a building name, such as "Ed." for "Edifício". The case of the abbreviation is
+ * kept: a name in capitals stays in capitals. An abbreviation is only taken when it starts a word, so a word that
+ * merely ends the same way is left as it is.
+ */
+export function expandName(value: string | null): string | null {
+  if (!value) return value;
+  let text = value;
+  CONFIG.nameExpansions.forEach(([short, full]) => {
+    const escaped = short.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const pattern = new RegExp(`(^|[\\s(/-])(${escaped})`, 'gi');
+    text = text.replace(pattern, (_match, before: string, token: string) => {
+      const spelled = token === token.toUpperCase() ? full.toUpperCase() : token === token.toLowerCase() ? full.toLowerCase() : full;
+      return `${before}${spelled} `;
+    });
+  });
+  return cleanText(text);
+}
+
 export function formatPostcode(value: unknown): string | null {
   const digits = String(value == null ? '' : value).replace(/\D/g, '');
   return digits.length === 8 ? `${digits.slice(0, 5)}-${digits.slice(5)}` : null;
@@ -68,7 +87,7 @@ export async function fetchAddresses(items: Candidate[]) {
       const row = pickDoor(rows);
       const street = streetCache.get(Number(row.cod_trecho)) || {};
       const number = cleanText(row.np);
-      const name = cleanText(row.nome_grupo);
+      const name = expandName(cleanText(row.nome_grupo));
       addressCache.set(code, {
         street: street.street || null,
         suburb: street.suburb || null,

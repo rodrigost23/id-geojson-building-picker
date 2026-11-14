@@ -7,7 +7,7 @@ import { composeInit, composePlan } from '../src/compose/plan.js';
 import { composePlanFor, composeShortcutApply, composeSummary, shortcutState } from '../src/compose/shortcuts.js';
 import { compose } from '../src/compose/state.js';
 import { CONFIG } from '../src/config.js';
-import { addressCache, addressFor, addressOf, fetchAddresses, streetCache } from '../src/data/addresses.js';
+import { addressCache, addressFor, addressOf, expandName, fetchAddresses, streetCache } from '../src/data/addresses.js';
 import { fetchCandidatesWide } from '../src/data/arcgis.js';
 import { baseFamily, choosePrimary, isBase, overlappingParts, partTags, partUse, representativePoints, stackAbove, supportOf } from '../src/data/candidates.js';
 import { distanceToRing, openRing, ringArea, ringContains } from '../src/geometry/local.js';
@@ -83,6 +83,7 @@ export const api = {
   addressCache,
   streetCache,
   fetchAddresses,
+  expandName,
   addressOf,
   addressFor,
   addressTags,

@@ -64,6 +64,12 @@ export const CONFIG = {
   sourceTag: 'IPP',
   /** Group names in the cadastre that are internal notes and not the name of a building. */
   junkNames: /^(FDS\b|EM CONSTRU)/i,
+  /**
+   * Abbreviations the cadastre uses in building names, and the word each one stands for. OSM wants names spelled out,
+   * and leaves abbreviating to whoever shows the map. A word is only changed when it is the whole abbreviation,
+   * with its period, so "Med." is left alone.
+   */
+  nameExpansions: [['Ed.', 'Edifício']] as [string, string][],
   /** Order in which overlapping footprints are preferred as the main building. */
   typePriority: ['A101', 'A121', 'A113', 'A119', 'A120', 'A122', 'A103', 'A104', 'A105'],
   /**
