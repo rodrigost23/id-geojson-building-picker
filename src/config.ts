@@ -94,6 +94,13 @@ export const CONFIG = {
   searchRadiusPx: 12,
   /** Upper limit for the search radius, in meters. */
   maxRadiusMeters: 15,
+  /**
+   * The service is asked for this radius, at least, and the answer is kept. A later point is served from it when its
+   * own search circle lies inside, so points up to this radius minus the search radius away need no request.
+   */
+  cacheRadiusMeters: 40,
+  /** Searches kept in the browser. The oldest are dropped first. */
+  cacheMaxSearches: 3000,
   /** A footprint under the click that is larger than the search radius is searched whole, up to this far from its center. */
   maxWidenMeters: 150,
   /** Existing nodes closer than this to a new vertex are kept instead of replaced. */

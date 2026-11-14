@@ -1,4 +1,5 @@
 import { CONFIG } from '../config.js';
+import { addressCache, cacheReady, persist, streetCache } from './cache.js';
 import type { Candidate } from '../types.js';
 import type { AddressRecord } from '../compose/types.js';
 
@@ -6,9 +7,7 @@ import type { AddressRecord } from '../compose/types.js';
 // street, five for the door). Two cadastre layers turn it into street, number, suburb,
 // postcode, number of floors and building name. Every request fails soft.
 
-export const addressCache = new Map();
-
-export const streetCache = new Map();
+export { addressCache, streetCache };
 
 export function clnpOf(item: Candidate) {
   const code = String((item.props && item.props.CLNP) || '').trim();
@@ -64,6 +63,7 @@ export function pickDoor(rows: Record<string, any>[]) {
 
 /** @param items footprints of the service */
 export async function fetchAddresses(items: Candidate[]) {
+  await cacheReady();
   const wanted = [...new Set(items.map(clnpOf).filter((code): code is string => code !== null))].filter((code) => !addressCache.has(code)).slice(0, 80);
   if (!wanted.length) return;
   try {
@@ -97,6 +97,8 @@ export async function fetchAddresses(items: Candidate[]) {
         name: name && !CONFIG.junkNames.test(name) ? name : null,
       });
     });
+    persist('addresses', wanted.map((code) => [code, addressCache.get(code) ?? null]));
+    persist('streets', streets.map((id) => [id, streetCache.get(id) ?? null]));
   } catch (err) {
     console.warn('[building-picker] address lookup failed', err);
   }

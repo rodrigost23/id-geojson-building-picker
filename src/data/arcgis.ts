@@ -1,10 +1,27 @@
 import { CONFIG } from '../config.js';
+import { cacheReady, cachedFootprints, rememberSearch } from './cache.js';
+import type { StoredFootprint } from './cache.js';
 import { interiorShare, rankCandidates, shareInside } from './candidates.js';
 import { distanceMeters, outerRing, ringArea, ringBounds } from '../geometry/local.js';
 import { typeCode } from '../osm/tags.js';
-import type { Point } from '../types.js';
+import type { Candidate, Point } from '../types.js';
 
+/**
+ * The footprints within a radius of a point. The service is asked for a wider circle than needed and the answer is
+ * kept, so the next points inside that circle are answered without a request.
+ */
 export async function fetchCandidates(loc: Point, radiusMeters: number) {
+  await cacheReady();
+  const within = (list: Candidate[]) => list.filter((c) => c.distance <= radiusMeters + 0.05);
+  const known = cachedFootprints(loc, radiusMeters);
+  if (known) return within(rankCandidates(known as Candidate[], loc));
+  const searched = Math.max(radiusMeters, CONFIG.cacheRadiusMeters);
+  const found = await requestFootprints(loc, searched);
+  rememberSearch(loc, searched, found);
+  return within(rankCandidates(found as Candidate[], loc));
+}
+
+async function requestFootprints(loc: Point, radiusMeters: number): Promise<StoredFootprint[]> {
   const params = new URLSearchParams({
     where: '1=1',
     geometry: JSON.stringify({ x: loc[0], y: loc[1], spatialReference: { wkid: 4326 } }),
@@ -23,7 +40,7 @@ export async function fetchCandidates(loc: Point, radiusMeters: number) {
   const data = await response.json();
   const features = Array.isArray(data.features) ? data.features : [];
 
-  const candidates = features
+  return features
     .filter((f: any) => f.geometry && /Polygon/.test(f.geometry.type))
     .map((feature: any) => {
       const ring = outerRing(feature.geometry);
@@ -35,11 +52,8 @@ export async function fetchCandidates(loc: Point, radiusMeters: number) {
         bounds: ringBounds(ring),
         area: ringArea(ring),
         code: typeCode(props),
-        distance: 0,
       };
     });
-
-  return rankCandidates(candidates, loc);
 }
 
 /**
