@@ -82,3 +82,26 @@ describe('using a part as the building', () => {
     });
   });
 });
+
+// The same base and wide part, with a tower on the wide part that reaches its edge.
+const withEdgeTower = () => [
+  footprint('B', 'A101', 4, [2, 3, 20, 10]),
+  footprint('G', 'A103', 6, [2, 3.5, 20, 9]),
+  footprint('E', 'A104', 9, [14, 6, 8, 4]),
+];
+
+describe('a part used as the building', () => {
+  it('is where the building starts, so what stands on it can be cut out of it', () => {
+    api.composeInit(point(12, 8), withEdgeTower(), withEdgeTower());
+    api.composeOpen();
+    cancelAnimationFrame(C.frame);
+    const [, g, e] = withEdgeTower();
+    api.composeStandAlone('G');
+    check('the building starts at the wide part', api.composeBuildingRoot('E') === 'G');
+    check('the tower can be cut out of it', api.composeCanReshape(e));
+    api.composeSetPart('E', 'cut');
+    const plan = api.composePlan(ctx);
+    check('one building, the wide part without the tower', plan.ok && plan.buildings.length === 1 && Math.abs(api.ringArea(plan.buildings[0].outline.ring) - (g.area - e.area)) < 1);
+    check('the tower is listed as cut out', plan.cut.some((item) => item.key === 'E'));
+  });
+});

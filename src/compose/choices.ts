@@ -90,11 +90,21 @@ export function composeNormalize() {
     });
 }
 
-/** The base, or the part that was split off, whose building a footprint is in. */
+/**
+ * Whether a footprint is where its building starts: a base, a part that was split off, or a part that is mapped in
+ * place of the footprint it stands on, which is left out.
+ */
+function composeStartsBuilding(key: string): boolean {
+  if (composeIsBase(key) || compose.split.has(key)) return true;
+  const above = compose.parent.get(key);
+  return composePartState(key) === 'in' && Boolean(above) && !composeActive(above as string);
+}
+
+/** The footprint where the building of a footprint starts: its base, or the part that stands in for it. */
 export function composeBuildingRoot(key: string): string {
   let up = compose.parent.get(key);
   while (up) {
-    if (composeIsBase(up) || compose.split.has(up)) return up;
+    if (composeStartsBuilding(up)) return up;
     up = compose.parent.get(up);
   }
   return key;
@@ -117,7 +127,7 @@ export function composeCanReshape(part: Candidate): boolean {
  */
 export function composeCanStandAlone(part: Candidate): boolean {
   const parent = compose.parent.get(part.key);
-  return Boolean(parent && composeActive(parent) && !compose.split.has(part.key) && composeIsBase(composeBuildingRoot(part.key)));
+  return Boolean(parent && composeActive(parent) && !compose.split.has(part.key) && !compose.split.has(composeBuildingRoot(part.key)));
 }
 
 /**
@@ -242,7 +252,7 @@ export function composeLosses(): Losses {
     const chain: string[] = [];
     while (up) {
       chain.push(up);
-      if (composeIsBase(up) || compose.split.has(up)) break;
+      if (composeStartsBuilding(up)) break;
       if (composePartState(up) === 'cut') return;
       up = compose.parent.get(up);
     }
