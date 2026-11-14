@@ -1,0 +1,16 @@
+{
+  "name": "building-picker-tests",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "node run.js && node compose.js && node condo.js && node addr.js && node holes-create.js && node holes-update.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@openstreetmap/id": "^2.42.3",
+    "jsdom": "^31.0.0"
+  }
+}
