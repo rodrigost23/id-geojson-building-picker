@@ -1,0 +1,98 @@
+import { CONFIG } from '../config.js';
+
+// Address data. The footprint service holds a cadastre code (CLNP: six digits for the
+// street, five for the door). Two cadastre layers turn it into street, number, suburb,
+// postcode, number of floors and building name. Every request fails soft.
+
+export const addressCache = new Map();
+
+export const streetCache = new Map();
+
+/** @returns {string | null} */
+export function clnpOf(item) {
+  const code = String((item.props && item.props.CLNP) || '').trim();
+  return /^\d{11}$/.test(code) ? code : null;
+}
+
+export function sqlList(values) {
+  return values.map((value) => (typeof value === 'number' ? String(value) : `'${String(value).replace(/'/g, "''")}'`)).join(',');
+}
+
+export async function queryRows(url, where, fields) {
+  const params = new URLSearchParams({ where, outFields: fields, returnGeometry: 'false', f: 'json' });
+  const response = await fetch(`${url}?${params.toString()}`);
+  if (!response.ok) throw new Error(`Service answered ${response.status}`);
+  const data = await response.json();
+  return (Array.isArray(data.features) ? data.features : []).map((feature) => feature.attributes || {});
+}
+
+export function cleanText(value) {
+  const text = String(value == null ? '' : value).replace(/\s+/g, ' ').trim();
+  return text || null;
+}
+
+export function formatPostcode(value) {
+  const digits = String(value == null ? '' : value).replace(/\D/g, '');
+  return digits.length === 8 ? `${digits.slice(0, 5)}-${digits.slice(5)}` : null;
+}
+
+/** The door row that describes the building itself: no complement, with a floor count. */
+export function pickDoor(rows) {
+  const score = (row) => (cleanText(row.compl_np) ? 0 : 2) + (Number(row.num_pavimentos) > 0 ? 1 : 0);
+  return rows.slice().sort((a, b) => score(b) - score(a))[0];
+}
+
+/** @param {any[]} items footprints of the service */
+export async function fetchAddresses(items) {
+  const wanted = [...new Set(items.map(clnpOf).filter(Boolean))].filter((code) => !addressCache.has(code)).slice(0, 80);
+  if (!wanted.length) return;
+  try {
+    const doors = await queryRows(
+      CONFIG.doorsUrl,
+      `clnp IN (${sqlList(wanted)})`,
+      'clnp,np,nome_grupo,num_pavimentos,cep,cod_trecho,compl_np',
+    );
+    const streets = [...new Set(doors.map((row) => row.cod_trecho).filter((id) => Number.isFinite(Number(id)) && !streetCache.has(Number(id))).map(Number))];
+    if (streets.length) {
+      const rows = await queryRows(CONFIG.streetsUrl, `cod_trecho IN (${sqlList(streets)})`, 'cod_trecho,completo,bairro');
+      streets.forEach((id) => streetCache.set(id, null));
+      rows.forEach((row) => streetCache.set(Number(row.cod_trecho), { street: cleanText(row.completo), suburb: cleanText(row.bairro) }));
+    }
+    wanted.forEach((code) => {
+      const rows = doors.filter((row) => String(row.clnp).trim() === code);
+      if (!rows.length) {
+        addressCache.set(code, null);
+        return;
+      }
+      const row = pickDoor(rows);
+      const street = streetCache.get(Number(row.cod_trecho)) || {};
+      const number = cleanText(row.np);
+      const name = cleanText(row.nome_grupo);
+      addressCache.set(code, {
+        street: street.street || null,
+        suburb: street.suburb || null,
+        number: number && Number(number) > 0 ? number : null,
+        postcode: formatPostcode(row.cep),
+        levels: Number(row.num_pavimentos) > 0 ? Number(row.num_pavimentos) : null,
+        name: name && !CONFIG.junkNames.test(name) ? name : null,
+      });
+    });
+  } catch (err) {
+    console.warn('[building-picker] address lookup failed', err);
+  }
+}
+
+/** @returns {any | null} */
+export function addressOf(item) {
+  const code = clnpOf(item);
+  return (code && addressCache.get(code)) || null;
+}
+
+/** The record of the first footprint in the list that has one. */
+export function addressFor(items) {
+  for (const item of items) {
+    const record = addressOf(item);
+    if (record) return record;
+  }
+  return null;
+}

@@ -1,3 +1,1 @@
-import { run } from './legacy.js';
-
-run();
+import './boot.js';

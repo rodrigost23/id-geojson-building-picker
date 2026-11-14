@@ -1,0 +1,75 @@
+import { CONFIG } from '../config.js';
+import { interiorShare, rankCandidates, shareInside } from './candidates.js';
+import { distanceMeters, outerRing, ringArea, ringBounds } from '../geometry/local.js';
+import { typeCode } from '../osm/tags.js';
+
+/**
+ * @param {number[]} loc
+ * @param {number} radiusMeters
+ * @returns {Promise<any[]>}
+ */
+export async function fetchCandidates(loc, radiusMeters) {
+  const params = new URLSearchParams({
+    where: '1=1',
+    geometry: JSON.stringify({ x: loc[0], y: loc[1], spatialReference: { wkid: 4326 } }),
+    geometryType: 'esriGeometryPoint',
+    inSR: '4326',
+    spatialRel: 'esriSpatialRelIntersects',
+    distance: String(radiusMeters),
+    units: 'esriSRUnit_Meter',
+    outFields: `FID,COD_LOTE,CLNP,${CONFIG.heightProperty},${CONFIG.typeProperty}`,
+    outSR: '4326',
+    returnGeometry: 'true',
+    f: 'geojson',
+  });
+  const response = await fetch(`${CONFIG.serviceUrl}?${params.toString()}`);
+  if (!response.ok) throw new Error(`Service answered ${response.status}`);
+  const data = await response.json();
+  const features = Array.isArray(data.features) ? data.features : [];
+
+  const candidates = features
+    .filter((f) => f.geometry && /Polygon/.test(f.geometry.type))
+    .map((feature) => {
+      const ring = outerRing(feature.geometry);
+      const props = feature.properties || {};
+      return {
+        key: String(feature.id ?? JSON.stringify(ring[0])),
+        props,
+        ring,
+        bounds: ringBounds(ring),
+        area: ringArea(ring),
+        code: typeCode(props),
+        distance: 0,
+      };
+    });
+
+  return rankCandidates(candidates, loc);
+}
+
+/**
+ * The footprints near a point. When the point lies in a base that reaches beyond the search
+ * radius (a large condominium), the pieces standing on that base are fetched too, since a
+ * tower can be farther from the click than the radius.
+ */
+export async function fetchCandidatesWide(loc) {
+  const list = await fetchCandidates(loc, CONFIG.maxRadiusMeters);
+  const holders = list.filter((c) => c.distance <= 0.05 && CONFIG.baseCodes.includes(c.code));
+  const seen = new Set(list.map((c) => c.key));
+  const extra = [];
+  for (const holder of holders) {
+    const [minX, minY, maxX, maxY] = holder.bounds;
+    const corners = [[minX, minY], [minX, maxY], [maxX, minY], [maxX, maxY]];
+    if (Math.max(...corners.map((corner) => distanceMeters(loc, corner))) <= CONFIG.maxRadiusMeters) continue;
+    const center = [(minX + maxX) / 2, (minY + maxY) / 2];
+    const radius = Math.max(...corners.map((corner) => distanceMeters(center, corner))) + 2;
+    if (radius > CONFIG.maxWidenMeters) continue;
+    const more = await fetchCandidates(center, radius);
+    more.forEach((c) => {
+      if (seen.has(c.key) || CONFIG.baseCodes.includes(c.code)) return;
+      if (interiorShare(c, holder) < 0.3 && shareInside(c, holder) < 0.5) return;
+      seen.add(c.key);
+      extra.push(c);
+    });
+  }
+  return extra.length ? rankCandidates([...list, ...extra], loc) : list;
+}

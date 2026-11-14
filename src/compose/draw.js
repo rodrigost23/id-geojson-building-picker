@@ -1,0 +1,133 @@
+import { composeApply, composeClose } from './execute.js';
+import { composeRefresh, css } from './panel.js';
+import { compose } from './state.js';
+import { describe } from '../data/candidates.js';
+import { getContext } from '../editor/context.js';
+import { toast } from '../editor/toast.js';
+import { ringContains } from '../geometry/local.js';
+import { mapNodeOf, swallow } from '../gestures/events.js';
+import { PREVIEW_COLORS, SVG_NS } from '../gestures/preview.js';
+
+export function composeDraw() {
+  compose.frame = 0;
+  const ctx = getContext();
+  if (!ctx || !compose.svg) return;
+  if (!compose.open) {
+    compose.svg.style.display = 'none';
+    return;
+  }
+  const rect = mapNodeOf(ctx).getBoundingClientRect();
+  css(compose.svg, { left: `${rect.left}px`, top: `${rect.top}px`, width: `${rect.width}px`, height: `${rect.height}px`, display: 'block' });
+  const svg = compose.svg;
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  const points = (ring) => ring.map((p) => ctx.project(p).map((v) => v.toFixed(1)).join(',')).join(' ');
+  const polygon = (ring, color, width, fill, dash) => {
+    const node = document.createElementNS(SVG_NS, 'polygon');
+    node.setAttribute('points', points(ring));
+    node.setAttribute('fill', color);
+    node.setAttribute('fill-opacity', String(fill));
+    node.setAttribute('stroke', color);
+    node.setAttribute('stroke-width', String(width));
+    node.setAttribute('stroke-linejoin', 'round');
+    if (dash) node.setAttribute('stroke-dasharray', dash);
+    svg.appendChild(node);
+  };
+  const label = (ring, text) => {
+    const open = ring.slice(0, -1);
+    const centre = [open.reduce((sum, p) => sum + p[0], 0) / open.length, open.reduce((sum, p) => sum + p[1], 0) / open.length];
+    const [x, y] = ctx.project(centre);
+    const node = document.createElementNS(SVG_NS, 'text');
+    node.setAttribute('x', x.toFixed(1));
+    node.setAttribute('y', y.toFixed(1));
+    node.setAttribute('text-anchor', 'middle');
+    node.setAttribute('font-size', '12');
+    node.setAttribute('font-family', 'sans-serif');
+    node.setAttribute('fill', '#fff');
+    node.setAttribute('stroke', '#000');
+    node.setAttribute('stroke-width', '3');
+    node.setAttribute('paint-order', 'stroke');
+    node.textContent = text;
+    svg.appendChild(node);
+  };
+  const plan = compose.plan;
+  const used = new Set();
+  if (plan) {
+    plan.buildings.forEach((building) => {
+      const existing = building.existing;
+      if (existing && existing.action !== 'create' && existing.action !== 'parts' && existing.action !== 'tags') {
+        polygon(existing.ring, '#ff453a', 3, 0.08, '7 5');
+        if (existing.removeParts) existing.olds.forEach((old) => polygon(ctx.graph().childNodes(old).map((n) => n.loc), '#ff453a', 2, 0.08, '4 4'));
+      }
+    });
+    plan.ignored.forEach((item) => polygon(item.ring, '#9a9a9a', 1.5, 0.05, '4 4'));
+    let color = 0;
+    plan.buildings.forEach((building) => {
+      const rows = [...(building.ground ? [building.ground] : []), ...building.parts];
+      rows.forEach((row) => {
+        if (row.item.mergedFrom) row.item.mergedFrom.forEach((member) => used.add(member.key));
+        used.add(row.item.key);
+        polygon(row.ring, PREVIEW_COLORS[color++ % PREVIEW_COLORS.length], 2, 0.2);
+      });
+      polygon(building.outline.ring, '#0a84ff', 3.5, building.parts.length ? 0.05 : 0.2);
+      (building.outline.holes || []).forEach((hole) => polygon(hole, '#ff9f0a', 2.5, 0.35, '6 3'));
+      rows.forEach((row) => label(row.ring, row.tags.height ? `${row.tags.height} m` : 'n/a'));
+      if (!rows.length) label(building.outline.ring, building.outline.tags.height ? `${building.outline.tags.height} m` : 'n/a');
+    });
+  }
+  const focused = compose.items.find((item) => item.key === compose.focus) || (compose.groups.find((group) => group.id === compose.focus) || {}).ring;
+  const focusRing = focused && focused.ring ? focused.ring : Array.isArray(focused) ? focused : null;
+  if (focusRing) polygon(focusRing, '#ffffff', 4, 0.15);
+  compose.frame = requestAnimationFrame(composeDraw);
+}
+
+export function composeOnKey(event) {
+  if (!compose.open) return;
+  if (event.key === 'Escape') {
+    swallow(event);
+    composeClose();
+  } else if (
+    event.key === 'Enter' &&
+    compose.plan &&
+    compose.plan.ok &&
+    !(event.target instanceof Element && event.target.closest('button, input'))
+  ) {
+    swallow(event);
+    composeApply();
+  }
+}
+
+/** With the panel open, the modifier and a click on a footprint changes its state instead of adding a building. */
+export function composeToggleAt(ctx, event) {
+  const rect = mapNodeOf(ctx).getBoundingClientRect();
+  const loc = ctx.projection.invert([event.clientX - rect.left, event.clientY - rect.top]);
+  const hit = compose.items.filter((item) => ringContains(item.ring, loc)).sort((a, b) => a.area - b.area)[0];
+  if (!hit) {
+    toast('No footprint of this panel here.');
+    return;
+  }
+  const base = compose.bases.find((entry) => entry.item.key === hit.key);
+  if (base) {
+    const order = ['in', 'apart', 'ignore'];
+    const labels = { in: 'in this building', apart: 'a separate building', ignore: 'left out' };
+    const next = order[(order.indexOf(compose.mode.get(hit.key)) + 1) % order.length];
+    compose.mode.set(hit.key, next);
+    toast(`${describe(hit)}: ${labels[next]}.`);
+  } else {
+    const owner = compose.bases.find((entry) => entry.parts.some((part) => part.key === hit.key));
+    if (!owner || compose.mode.get(owner.item.key) === 'ignore') {
+      toast('The base of this footprint is left out.');
+      return;
+    }
+    if (compose.split.has(hit.key)) {
+      compose.split.delete(hit.key);
+      toast(`${describe(hit)}: back to a part.`);
+    } else if (compose.include.has(hit.key)) {
+      compose.include.delete(hit.key);
+      toast(`${describe(hit)}: left out.`);
+    } else {
+      compose.include.add(hit.key);
+      toast(`${describe(hit)}: included.`);
+    }
+  }
+  composeRefresh();
+}
