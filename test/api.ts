@@ -3,6 +3,7 @@ import { composeToggleAt } from '../src/compose/draw.js';
 import { composeApply, composeClose } from '../src/compose/execute.js';
 import { composeEnsureUi, composeRender } from '../src/compose/panel.js';
 import { composeInit, composePlan, composeTogglePromoted } from '../src/compose/plan.js';
+import { composePlanFor, composeShortcutApply, composeSummary, shortcutState } from '../src/compose/shortcuts.js';
 import { compose } from '../src/compose/state.js';
 import { CONFIG } from '../src/config.js';
 import { addressCache, addressFor, addressOf, fetchAddresses, streetCache } from '../src/data/addresses.js';
@@ -56,6 +57,10 @@ export const api = {
   composeClose,
   composeTogglePromoted,
   composeToggleAt,
+  composePlanFor,
+  composeShortcutApply,
+  composeSummary,
+  shortcutState,
   composeEnsureUi,
   composeRender,
   partUse,

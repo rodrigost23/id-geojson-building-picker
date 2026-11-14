@@ -137,4 +137,66 @@ describe('compose panel', () => {
     check('two buildings in the graph with a shared wall', blds.length === 2 && shared >= 2);
     check('no missing nodes after split', sw.every((x) => x.nodes.every((i) => ctx.g.hasEntity(i))));
   });
+  it('applies shortcuts with one change and never touches the panel state', () => {
+    initFound();
+    C.mode.set(found.a.key, 'in'); C.mode.set(found.b.key, 'in');
+    ctx = mkctx(); plan = api.composePlan(ctx);
+    const flat = api.shortcutState(ctx, 'flat', plan);
+    check('as one building is available when there are parts', flat.shown && flat.enabled);
+    const flatPlan = api.composePlanFor(ctx, 'flat');
+    check('the flat shortcut plans buildings without parts', flatPlan.buildings.length > 0 && flatPlan.buildings.every((b) => b.flat && !b.parts.length));
+    check('planning a shortcut leaves the panel state alone', C.flat === false && C.tags === true && C.existingAction === null);
+    const geometry = api.composePlanFor(ctx, 'geometry');
+    const addressKeys = (b) => Object.keys(b.outline.tags).filter((k) => k.startsWith('addr:') || k === 'name' || k === 'building:levels');
+    check('geometry only writes no address, name or levels', geometry.buildings.every((b) => addressKeys(b).length === 0));
+    const address = api.shortcutState(ctx, 'address', plan);
+    check('address only is refused with the reason when nothing is mapped', address.shown && !address.enabled && /No building is mapped/.test(address.reason));
+    check('the summary names the count and the missing parts', /building/.test(api.composeSummary(flatPlan)) && /no parts/.test(api.composeSummary(flatPlan)));
+  });
+
+  it('applies the address shortcut to a building that already exists, keeping its shape', () => {
+    initFound();
+    C.mode.set(found.a.key, 'in'); C.mode.set(found.b.key, 'in');
+    ctx = mkctx(); api.composeApply(ctx);
+    const outlineOf = () => Object.values(ctx.g.entities).find((e) => e && e.type === 'way' && e.tags.building);
+    const before = JSON.stringify(outlineOf().nodes);
+    initFound();
+    C.mode.set(found.a.key, 'in'); C.mode.set(found.b.key, 'in');
+    plan = api.composePlan(ctx);
+    const state = api.shortcutState(ctx, 'address', plan);
+    check('address only is shown for a building that is mapped', state.shown);
+    const tagsPlan = api.composePlanFor(ctx, 'address');
+    const main = tagsPlan.buildings.find((b) => b.main);
+    if (state.enabled) {
+      check('the address plan only sets tags', main.existing.action === 'tags');
+      api.composeShortcutApply('address');
+      check('the shape of the existing building is unchanged', JSON.stringify(outlineOf().nodes) === before);
+    } else {
+      check('address only explains why it cannot run', Boolean(state.reason));
+    }
+  });
+
+  it('cuts a left-out part from the outline of its base', () => {
+    let cutCase = null;
+    for (const b of bases) {
+      if (cutCase) break;
+      const cs = around([b.ring[0][0], b.ring[0][1]], 40); api.composeInit([b.ring[0][0], b.ring[0][1]], cs, cs.filter((c) => c.key === b.key));
+      const e = C.bases.find((x) => x.item.key === b.key); if (!e) continue;
+      const p = e.parts.find((q) => api.ringDifference(b.ring, q.ring));
+      if (p) cutCase = { b, p, cs, loc: [b.ring[0][0], b.ring[0][1]] };
+    }
+    check('a base with an edge part exists', Boolean(cutCase));
+    api.composeInit(cutCase.loc, cutCase.cs, cutCase.cs.filter((c) => c.key === cutCase.b.key)); C.open = true;
+    C.mode.set(cutCase.b.key, 'in'); C.include.delete(cutCase.p.key);
+    ctx = mkctx();
+    const whole = api.composePlan(ctx);
+    check('left out alone keeps the full outline', Math.abs(api.ringArea(whole.buildings[0].outline.ring) - cutCase.b.area) < 1);
+    C.cut.add(cutCase.p.key);
+    const cut = api.composePlan(ctx);
+    check('cut gives one building without the part', cut.ok && cut.buildings.length === 1 && api.ringArea(cut.buildings[0].outline.ring) < cutCase.b.area - 1);
+    check('the cut part is not mapped', cut.ignored.some((i) => i.key === cutCase.p.key));
+    api.composeApply(ctx);
+    const blds = Object.values(ctx.g.entities).filter((e) => e && e.type === 'way' && e.tags.building);
+    check('one building is added', blds.length === 1);
+  });
 });

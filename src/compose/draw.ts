@@ -6,8 +6,11 @@ import { getContext } from '../editor/context.js';
 import { toast } from '../editor/toast.js';
 import { ringContains } from '../geometry/local.js';
 import { mapNodeOf, swallow } from '../gestures/events.js';
-import { PREVIEW_COLORS, SVG_NS } from '../gestures/preview.js';
+import { SVG_NS } from '../gestures/preview.js';
 import type { EditorContext, OsmEntity, Ring } from '../types.js';
+
+/** The look of each state of a footprint, shared by the map overlay and the panel. */
+export const STATE_COLORS = { in: '#4da3ff', own: '#2fd3a0', out: '#8e98a6' };
 
 export function composeDraw() {
   compose.frame = 0;
@@ -62,16 +65,24 @@ export function composeDraw() {
         if (existing.removeParts) existing.olds.forEach((old) => polygon(ctx.graph().childNodes(old).map((n: OsmEntity) => n.loc), '#ff453a', 2, 0.08, '4 4'));
       }
     });
-    plan.ignored.forEach((item) => polygon(item.ring, '#9a9a9a', 1.5, 0.05, '4 4'));
-    let color = 0;
+    plan.ignored.forEach((item) => polygon(item.ring, STATE_COLORS.out, 1.5, 0.05, '4 4'));
     plan.buildings.forEach((building) => {
+      const existing = building.existing;
+      if (existing && existing.action === 'tags') {
+        // Only the tags change, so the building already mapped is what the preview shows.
+        polygon(existing.ring, '#ffffff', 3, 0.1);
+        label(existing.ring, 'address only, shape kept');
+        return;
+      }
+      // One look for each state, on the map and in the panel: the first building is blue, the others green.
+      const color = building.main ? STATE_COLORS.in : STATE_COLORS.own;
       const rows = [...(building.ground ? [building.ground] : []), ...building.parts];
       rows.forEach((row) => {
         if (row.item.mergedFrom) row.item.mergedFrom.forEach((member) => used.add(member.key));
         used.add(row.item.key);
-        polygon(row.ring, PREVIEW_COLORS[color++ % PREVIEW_COLORS.length], 2, 0.2);
+        polygon(row.ring, color, 1.5, 0.3);
       });
-      polygon(building.outline.ring, '#0a84ff', 3.5, building.parts.length ? 0.05 : 0.2);
+      polygon(building.outline.ring, color, 3.5, building.parts.length ? 0.05 : 0.2);
       (building.outline.holes || []).forEach((hole) => polygon(hole, '#ff9f0a', 2.5, 0.35, '6 3'));
       rows.forEach((row) => label(row.ring, row.tags.height ? `${row.tags.height} m` : 'n/a'));
       if (!rows.length) label(building.outline.ring, building.outline.tags.height ? `${building.outline.tags.height} m` : 'n/a');
@@ -132,6 +143,7 @@ export function composeToggleAt(ctx: EditorContext, event: MouseEvent) {
       toast(`${describe(hit)}: left out.`);
     } else {
       compose.include.add(hit.key);
+      compose.cut.delete(hit.key);
       toast(`${describe(hit)}: included.`);
     }
   }

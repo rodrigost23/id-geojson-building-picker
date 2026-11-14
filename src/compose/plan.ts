@@ -23,11 +23,13 @@ export function composeInit(loc: Point, candidates: Candidate[], nearby: Candida
   compose.primaryKey = choosePrimary(nearby, candidates).key;
   compose.promoted = new Set();
   compose.split = new Set();
+  compose.cut = new Set();
   compose.mode = new Map();
   compose.include = new Set();
   compose.groupOn = new Map();
   compose.groupHeight = new Map();
   compose.flat = false;
+  compose.tags = true;
   compose.unionBases = true;
   compose.unionHeight = null;
   compose.existingAction = null;
@@ -242,7 +244,7 @@ export function composeBuilding(ctx: EditorContext, entry: PlanEntry, plan: Plan
   delete outlineBase.height;
   if (top >= CONFIG.minHeight) outlineBase.height = String(round1(top));
   const record = addressFor([...baseItems].sort((a, b) => b.area - a.area));
-  Object.assign(outlineBase, addressTags(record, s.fields));
+  if (s.tags) Object.assign(outlineBase, addressTags(record, s.fields));
 
   const parts: any[] = [];
   if (!s.flat) {
@@ -310,30 +312,40 @@ export function composeBuilding(ctx: EditorContext, entry: PlanEntry, plan: Plan
 
 /**
  * A part marked as split off becomes a building of its own and the base loses its footprint,
- * so the base keeps the rest of its shape. Parts standing on the split part go with it.
+ * so the base keeps the rest of its shape. A part marked as cut is not mapped at all, but the
+ * base loses its footprint the same way. Parts standing on either go with it.
  */
 export function composeExpand(base: BaseEntry, plan: Plan): { main: BaseEntry; extra: BaseEntry[] } | null {
   const splits = base.parts.filter((part) => compose.split.has(part.key));
-  if (!splits.length) return { main: base, extra: [] };
+  const cuts = base.parts.filter((part) => compose.cut.has(part.key) && !compose.split.has(part.key) && !compose.include.has(part.key));
+  if (!splits.length && !cuts.length) return { main: base, extra: [] };
   let ring = base.item.ring;
   const extra = [];
-  for (const part of splits) {
+  const dropped = new Set<string>();
+  for (const part of [...splits, ...cuts]) {
     const rest = ringDifference(ring, part.ring);
     if (!rest) {
-      plan.notes.push(`${describe(part)} is not against the edge of its base, so it cannot be split off.`);
+      const how = compose.split.has(part.key) ? 'split off' : 'cut out';
+      plan.notes.push(`${describe(part)} is not against the edge of its base, so it cannot be ${how}.`);
       return null;
     }
     ring = closedRing(rest);
-    extra.push({
-      item: part,
-      promoted: false,
-      parts: base.parts.filter((other) => other.key !== part.key && !compose.split.has(other.key) && insideRing(other, part.ring)),
-    });
+    const standing = base.parts.filter((other) => other.key !== part.key && !compose.split.has(other.key) && insideRing(other, part.ring));
+    if (compose.split.has(part.key)) {
+      extra.push({ item: part, promoted: false, parts: standing });
+    } else {
+      plan.ignored.push(part);
+      standing.forEach((other) => dropped.add(other.key));
+    }
   }
-  const moved = new Set(extra.flatMap((entry) => entry.parts.map((part) => part.key)));
+  const moved = new Set([...extra.flatMap((entry) => entry.parts.map((part) => part.key)), ...dropped]);
   const item = { ...base.item, ring, bounds: ringBounds(ring), area: ringArea(ring) };
   return {
-    main: { item, promoted: base.promoted, parts: base.parts.filter((part) => !compose.split.has(part.key) && !moved.has(part.key)) },
+    main: {
+      item,
+      promoted: base.promoted,
+      parts: base.parts.filter((part) => !compose.split.has(part.key) && !compose.cut.has(part.key) && !moved.has(part.key)),
+    },
     extra,
   };
 }

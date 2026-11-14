@@ -114,10 +114,14 @@ export interface ComposeState {
   primaryKey: string | null;
   promoted: Set<string>;
   split: Set<string>;
+  /** Parts left out of the building whose footprint is also cut from the outline of their base. */
+  cut: Set<string>;
   bases: BaseEntry[];
   mode: Map<string, string>;
   include: Set<string>;
   flat: boolean;
+  /** Whether address, name and levels are written. Off leaves only the geometry and the source tags. */
+  tags: boolean;
   unionBases: boolean;
   unionHeight: number | null;
   groups: RoofGroup[];
